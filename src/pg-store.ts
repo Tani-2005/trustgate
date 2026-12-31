@@ -8,11 +8,56 @@ import {
 } from "./audit.ts";
 import { formatConsentCheckCacheKey, TrustGateError } from "./store.ts";
 import type {
+  BreachCaseView,
+  BreachSeverity,
+  BreachStatus,
+  ConsentChannel,
   ConsentCheckResponse,
   ConsentRecordView,
+  ConsentSource,
+  ConsentStatus,
+  ErasureStatus,
+  ErasureTaskView,
+  IdempotencyRecord,
+  NoticeOnlyItemView,
   NoticeView,
-  SupportedLanguage,
+  NotificationDeliveryRecord,
+  OtpChallengeRecord,
+  PrincipalConsentHubView,
+  ProcessorAck,
+  RightsRequestStatus,
+  RightsRequestType,
+  RightsRequestView,
 } from "./types.ts";
+import type { SupportedLanguage } from "./validator.ts";
+
+function toIsoString(v: string | Date): string {
+  return v instanceof Date ? v.toISOString() : new Date(v).toISOString();
+}
+
+function toIsoOrNull(v: string | Date | null): string | null {
+  return v === null ? null : toIsoString(v);
+}
+
+export interface PgCreateConsentParams {
+  readonly id: string;
+  readonly principal_id: string;
+  readonly purpose_id: string;
+  readonly purpose_code: string;
+  readonly notice_id: string;
+  readonly status: ConsentStatus;
+  readonly channel: ConsentChannel;
+  readonly source: ConsentSource;
+  readonly cm_artefact_ref?: string | null;
+  readonly supersedes_consent_id?: string | null;
+  readonly granted_at?: string | null;
+  readonly expires_at?: string | null;
+  readonly notification_flagged?: boolean;
+  readonly proof_ref?: string | null;
+  readonly actor: string;
+  readonly idempotency_key?: string | null;
+  readonly audit_entry_id: string;
+}
 
 /**
  * Minimal structural interface matching `pg`'s Pool / PoolClient so TrustGate
@@ -491,6 +536,914 @@ export class PostgresTrustGateAdapter {
         expectedTenantId: tenantId,
         expectedInitialPrevHash: GENESIS_PREV_HASH,
       });
+    });
+  }
+
+  async listAuditEntries(tenantId: string): Promise<AuditLogEntry[]> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const res = await client.query<{
+        seq: string | number;
+        id: string;
+        tenant_id: string;
+        ts: string | Date;
+        actor: string;
+        action: string;
+        entity: string;
+        entity_id: string;
+        metadata_json: JsonObject;
+        prev_hash: string;
+        hash: string;
+      }>(
+        `SELECT seq, id, tenant_id, ts, actor, action, entity, entity_id,
+                metadata_json, prev_hash, hash
+         FROM audit_log ORDER BY seq ASC`,
+      );
+      return res.rows.map((r) => ({
+        seq: Number(r.seq),
+        id: r.id,
+        tenant_id: r.tenant_id,
+        ts: toIsoString(r.ts),
+        actor: r.actor,
+        action: r.action,
+        entity: r.entity,
+        entity_id: r.entity_id,
+        metadata_json: r.metadata_json,
+        prev_hash: r.prev_hash,
+        hash: r.hash,
+      }));
+    });
+  }
+
+  async getPrincipalConsentHub(
+    tenantId: string,
+    idOrCbs: string,
+  ): Promise<PrincipalConsentHubView> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const principalRes = await client.query<{
+        id: string;
+        cbs_customer_id: string;
+        masked_mobile: string;
+        language: SupportedLanguage;
+        kyc_status: PrincipalConsentHubView["principal"]["kyc_status"];
+        is_minor: boolean;
+        cache_epoch: string | number;
+      }>(
+        `SELECT id, cbs_customer_id, masked_mobile, language, kyc_status, is_minor, cache_epoch
+         FROM data_principal
+         WHERE id = $1 OR cbs_customer_id = $1
+         LIMIT 1`,
+        [idOrCbs],
+      );
+      const p = principalRes.rows[0];
+      if (!p) {
+        throw new TrustGateError(
+          404,
+          "principal_not_found",
+          `Principal "${idOrCbs}" not found in tenant.`,
+        );
+      }
+
+      const consentsRes = await client.query<{
+        id: string;
+        purpose_code: string;
+        purpose_title: string;
+        status: ConsentStatus;
+        channel: ConsentChannel;
+        source: ConsentSource;
+        cm_artefact_ref: string | null;
+        supersedes_consent_id: string | null;
+        notice_version: string;
+        granted_at: string | Date | null;
+        withdrawn_at: string | Date | null;
+        expires_at: string | Date | null;
+        notification_flagged: boolean;
+      }>(
+        `SELECT c.id, pur.code AS purpose_code, pur.title AS purpose_title,
+                c.status, c.channel, c.source, c.cm_artefact_ref,
+                c.supersedes_consent_id, n.version AS notice_version,
+                c.granted_at, c.withdrawn_at, c.expires_at, c.notification_flagged
+         FROM consent c
+         JOIN purpose pur ON pur.tenant_id = c.tenant_id AND pur.id = c.purpose_id
+         JOIN notice n ON n.tenant_id = c.tenant_id AND n.id = c.notice_id
+         WHERE c.principal_id = $1
+         ORDER BY c.created_at DESC`,
+        [p.id],
+      );
+
+      const consents: ConsentRecordView[] = consentsRes.rows.map((r) => ({
+        id: r.id,
+        purpose_code: r.purpose_code,
+        purpose_title: r.purpose_title,
+        status: r.status,
+        channel: r.channel,
+        source: r.source,
+        cm_artefact_ref: r.cm_artefact_ref,
+        supersedes_consent_id: r.supersedes_consent_id,
+        notice_version: r.notice_version,
+        granted_at: toIsoOrNull(r.granted_at),
+        withdrawn_at: toIsoOrNull(r.withdrawn_at),
+        expires_at: toIsoOrNull(r.expires_at),
+        notification_flagged: r.notification_flagged,
+      }));
+
+      const counts = { active: 0, pending: 0, expired: 0, withdrawn: 0 };
+      for (const c of consents) {
+        if (c.status === "active") counts.active += 1;
+        else if (c.status === "pending") counts.pending += 1;
+        else if (c.status === "expired") counts.expired += 1;
+        else if (c.status === "withdrawn") counts.withdrawn += 1;
+      }
+
+      const noticeOnlyRes = await client.query<{
+        purpose_code: string;
+        title: string;
+        law_ref: string | null;
+        description: string;
+      }>(
+        `SELECT pur.code AS purpose_code, pur.title, lh.law_ref, pur.description
+         FROM purpose pur
+         LEFT JOIN legal_hold_rule lh
+           ON lh.tenant_id = pur.tenant_id AND lh.id = pur.legal_hold_rule_id
+         WHERE pur.legal_basis = 'legal_obligation' AND pur.active = true
+         ORDER BY pur.code ASC`,
+      );
+      const notice_only_items: NoticeOnlyItemView[] = noticeOnlyRes.rows.map((r) => ({
+        purpose_code: r.purpose_code,
+        title: r.title,
+        law_ref: r.law_ref ?? "Statutory Banking Mandate",
+        description: r.description,
+      }));
+
+      return {
+        principal: {
+          id: p.id,
+          cbs_customer_id: p.cbs_customer_id,
+          masked_mobile: p.masked_mobile,
+          language: p.language,
+          kyc_status: p.kyc_status,
+          is_minor: p.is_minor,
+          cache_epoch: Number(p.cache_epoch),
+          counts,
+        },
+        consents,
+        notice_only_items,
+      };
+    });
+  }
+
+  async createConsent(
+    tenantId: string,
+    params: PgCreateConsentParams,
+  ): Promise<{ readonly consent: ConsentRecordView; readonly newEpoch: number | null }> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const nowIso = this.now().toISOString();
+      const inserted = await client.query<{
+        id: string;
+        purpose_code: string;
+        purpose_title: string;
+        status: ConsentStatus;
+        channel: ConsentChannel;
+        source: ConsentSource;
+        cm_artefact_ref: string | null;
+        supersedes_consent_id: string | null;
+        notice_version: string;
+        granted_at: string | Date | null;
+        withdrawn_at: string | Date | null;
+        expires_at: string | Date | null;
+        notification_flagged: boolean;
+      }>(
+        `INSERT INTO consent (
+           id, tenant_id, principal_id, purpose_id, notice_id, status, channel, source,
+           cm_artefact_ref, supersedes_consent_id, granted_at, expires_at,
+           notification_flagged, proof_ref
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+         RETURNING id,
+                   (SELECT code FROM purpose WHERE id = $4) AS purpose_code,
+                   (SELECT title FROM purpose WHERE id = $4) AS purpose_title,
+                   status, channel, source, cm_artefact_ref, supersedes_consent_id,
+                   (SELECT version FROM notice WHERE id = $5) AS notice_version,
+                   granted_at, withdrawn_at, expires_at, notification_flagged`,
+        [
+          params.id,
+          tenantId,
+          params.principal_id,
+          params.purpose_id,
+          params.notice_id,
+          params.status,
+          params.channel,
+          params.source,
+          params.cm_artefact_ref ?? null,
+          params.supersedes_consent_id ?? null,
+          params.granted_at ?? (params.status === "active" ? nowIso : null),
+          params.expires_at ?? null,
+          params.notification_flagged ?? false,
+          params.proof_ref ?? null,
+        ],
+      );
+      const row = inserted.rows[0];
+      if (!row) {
+        throw new TrustGateError(500, "consent_insert_failed", "Consent insert failed.");
+      }
+
+      const eventType = params.status === "active" ? "consent.granted" : `consent.${params.status}`;
+      await client.query(
+        `INSERT INTO consent_event (tenant_id, consent_id, event_type, actor, payload_json, idempotency_key)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6)`,
+        [
+          tenantId,
+          row.id,
+          eventType,
+          params.actor,
+          JSON.stringify({ channel: params.channel, supersedes_consent_id: params.supersedes_consent_id ?? null }),
+          params.idempotency_key ?? null,
+        ],
+      );
+
+      let newEpoch: number | null = null;
+      if (params.status === "active") {
+        const epochRes = await client.query<{ cache_epoch: string | number }>(
+          `UPDATE data_principal SET cache_epoch = cache_epoch + 1 WHERE id = $1 RETURNING cache_epoch`,
+          [params.principal_id],
+        );
+        newEpoch = Number(epochRes.rows[0]?.cache_epoch ?? 0);
+        await client.query(
+          `INSERT INTO outbox_event (tenant_id, topic, aggregate_type, aggregate_id, payload_json)
+           VALUES ($1, 'consent.granted', 'consent', $2, $3::jsonb)`,
+          [tenantId, row.id, JSON.stringify({ consent_id: row.id, purpose_code: params.purpose_code })],
+        );
+      }
+
+      await this.appendAuditInTx(client, tenantId, {
+        id: params.audit_entry_id,
+        actor: params.actor,
+        action: eventType,
+        entity: "consent",
+        entity_id: row.id,
+        metadata_json: { purpose_code: params.purpose_code, channel: params.channel },
+        ts: nowIso,
+      });
+
+      return {
+        newEpoch,
+        consent: {
+          id: row.id,
+          purpose_code: row.purpose_code,
+          purpose_title: row.purpose_title,
+          status: row.status,
+          channel: row.channel,
+          source: row.source,
+          cm_artefact_ref: row.cm_artefact_ref,
+          supersedes_consent_id: row.supersedes_consent_id,
+          notice_version: row.notice_version,
+          granted_at: toIsoOrNull(row.granted_at),
+          withdrawn_at: toIsoOrNull(row.withdrawn_at),
+          expires_at: toIsoOrNull(row.expires_at),
+          notification_flagged: row.notification_flagged,
+        },
+      };
+    });
+  }
+
+  async approveConsentAtomic(
+    tenantId: string,
+    consentId: string,
+    checkerId: string,
+    expiresAtIso: string,
+    auditEntryId: string,
+    idempotencyKey?: string | null,
+  ): Promise<{ readonly consent: ConsentRecordView; readonly newEpoch: number }> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const nowIso = this.now().toISOString();
+      const updatedRes = await client.query<{
+        id: string;
+        principal_id: string;
+        purpose_code: string;
+        purpose_title: string;
+        channel: ConsentChannel;
+        source: ConsentSource;
+        cm_artefact_ref: string | null;
+        supersedes_consent_id: string | null;
+        notice_version: string;
+        granted_at: string | Date | null;
+        withdrawn_at: string | Date | null;
+        expires_at: string | Date | null;
+        notification_flagged: boolean;
+      }>(
+        `UPDATE consent c
+         SET status = 'active', granted_at = $2, expires_at = $3,
+             approved_by = $4, approved_at = $2
+         FROM purpose pur, notice n
+         WHERE c.id = $1 AND c.status = 'pending'
+           AND pur.tenant_id = c.tenant_id AND pur.id = c.purpose_id
+           AND n.tenant_id = c.tenant_id AND n.id = c.notice_id
+         RETURNING c.id, c.principal_id, pur.code AS purpose_code, pur.title AS purpose_title,
+                   c.channel, c.source, c.cm_artefact_ref, c.supersedes_consent_id,
+                   n.version AS notice_version, c.granted_at, c.withdrawn_at,
+                   c.expires_at, c.notification_flagged`,
+        [consentId, nowIso, expiresAtIso, checkerId],
+      );
+      const row = updatedRes.rows[0];
+      if (!row) {
+        throw new TrustGateError(
+          409,
+          "consent_not_pending",
+          `Pending consent "${consentId}" not found for approval.`,
+        );
+      }
+
+      const epochRes = await client.query<{ cache_epoch: string | number }>(
+        `UPDATE data_principal SET cache_epoch = cache_epoch + 1 WHERE id = $1 RETURNING cache_epoch`,
+        [row.principal_id],
+      );
+      const newEpoch = Number(epochRes.rows[0]?.cache_epoch ?? 0);
+
+      await client.query(
+        `INSERT INTO consent_event (tenant_id, consent_id, event_type, actor, payload_json, idempotency_key)
+         VALUES ($1, $2, 'consent.approved', $3, $4::jsonb, $5)`,
+        [tenantId, row.id, checkerId, JSON.stringify({ new_cache_epoch: newEpoch }), idempotencyKey ?? null],
+      );
+      await client.query(
+        `INSERT INTO outbox_event (tenant_id, topic, aggregate_type, aggregate_id, payload_json)
+         VALUES ($1, 'consent.granted', 'consent', $2, $3::jsonb)`,
+        [tenantId, row.id, JSON.stringify({ consent_id: row.id, purpose_code: row.purpose_code })],
+      );
+      await this.appendAuditInTx(client, tenantId, {
+        id: auditEntryId,
+        actor: checkerId,
+        action: "consent.approved",
+        entity: "consent",
+        entity_id: row.id,
+        metadata_json: { new_cache_epoch: newEpoch, purpose_code: row.purpose_code },
+        ts: nowIso,
+      });
+
+      return {
+        newEpoch,
+        consent: {
+          id: row.id,
+          purpose_code: row.purpose_code,
+          purpose_title: row.purpose_title,
+          status: "active",
+          channel: row.channel,
+          source: row.source,
+          cm_artefact_ref: row.cm_artefact_ref,
+          supersedes_consent_id: row.supersedes_consent_id,
+          notice_version: row.notice_version,
+          granted_at: toIsoOrNull(row.granted_at),
+          withdrawn_at: toIsoOrNull(row.withdrawn_at),
+          expires_at: toIsoOrNull(row.expires_at),
+          notification_flagged: row.notification_flagged,
+        },
+      };
+    });
+  }
+
+  async listErasureTasks(
+    tenantId: string,
+    status?: ErasureStatus,
+  ): Promise<ErasureTaskView[]> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const res = status
+        ? await client.query<{
+            id: string;
+            principal_id: string;
+            consent_id: string;
+            status: ErasureStatus;
+            held_by_rule_id: string | null;
+            hold_reason: string | null;
+            processor_acks_json: ProcessorAck[];
+            created_at: string | Date;
+            completed_at: string | Date | null;
+          }>(
+            `SELECT id, principal_id, consent_id, status, held_by_rule_id, hold_reason,
+                    processor_acks_json, created_at, completed_at
+             FROM erasure_task WHERE status = $1 ORDER BY created_at ASC`,
+            [status],
+          )
+        : await client.query<{
+            id: string;
+            principal_id: string;
+            consent_id: string;
+            status: ErasureStatus;
+            held_by_rule_id: string | null;
+            hold_reason: string | null;
+            processor_acks_json: ProcessorAck[];
+            created_at: string | Date;
+            completed_at: string | Date | null;
+          }>(
+            `SELECT id, principal_id, consent_id, status, held_by_rule_id, hold_reason,
+                    processor_acks_json, created_at, completed_at
+             FROM erasure_task ORDER BY created_at ASC`,
+          );
+      return res.rows.map((r) => ({
+        id: r.id,
+        principal_id: r.principal_id,
+        consent_id: r.consent_id,
+        status: r.status,
+        held_by_rule_id: r.held_by_rule_id,
+        hold_reason: r.hold_reason,
+        processor_acks: r.processor_acks_json ?? [],
+        created_at: toIsoString(r.created_at),
+        completed_at: toIsoOrNull(r.completed_at),
+      }));
+    });
+  }
+
+  async updateErasureTask(
+    tenantId: string,
+    taskId: string,
+    update: {
+      readonly status: "done" | "held";
+      readonly held_by_rule_id?: string | null;
+      readonly hold_reason?: string | null;
+      readonly processor_acks?: readonly ProcessorAck[];
+    },
+    actor: string,
+    auditEntryId: string,
+  ): Promise<ErasureTaskView> {
+    if (update.status === "held" && (!update.held_by_rule_id || !update.hold_reason?.trim())) {
+      throw new TrustGateError(
+        400,
+        "legal_hold_reason_required",
+        "held status requires both held_by_rule_id and non-empty hold_reason.",
+      );
+    }
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const nowIso = this.now().toISOString();
+      const res = await client.query<{
+        id: string;
+        principal_id: string;
+        consent_id: string;
+        status: ErasureStatus;
+        held_by_rule_id: string | null;
+        hold_reason: string | null;
+        processor_acks_json: ProcessorAck[];
+        created_at: string | Date;
+        completed_at: string | Date | null;
+      }>(
+        `UPDATE erasure_task
+         SET status = $2,
+             held_by_rule_id = CASE WHEN $2 = 'held' THEN $3 ELSE held_by_rule_id END,
+             hold_reason = CASE WHEN $2 = 'held' THEN $4 ELSE hold_reason END,
+             completed_at = CASE WHEN $2 = 'done' THEN $5::timestamptz ELSE NULL END,
+             processor_acks_json = COALESCE($6::jsonb, processor_acks_json)
+         WHERE id = $1
+         RETURNING id, principal_id, consent_id, status, held_by_rule_id, hold_reason,
+                   processor_acks_json, created_at, completed_at`,
+        [
+          taskId,
+          update.status,
+          update.held_by_rule_id ?? null,
+          update.hold_reason?.trim() ?? null,
+          nowIso,
+          update.processor_acks ? JSON.stringify(update.processor_acks) : null,
+        ],
+      );
+      const r = res.rows[0];
+      if (!r) {
+        throw new TrustGateError(404, "erasure_task_not_found", "Erasure task not found.");
+      }
+      await this.appendAuditInTx(client, tenantId, {
+        id: auditEntryId,
+        actor,
+        action: `erasure.${update.status}`,
+        entity: "erasure_task",
+        entity_id: r.id,
+        metadata_json: { held_by_rule_id: r.held_by_rule_id },
+        ts: nowIso,
+      });
+      return {
+        id: r.id,
+        principal_id: r.principal_id,
+        consent_id: r.consent_id,
+        status: r.status,
+        held_by_rule_id: r.held_by_rule_id,
+        hold_reason: r.hold_reason,
+        processor_acks: r.processor_acks_json ?? [],
+        created_at: toIsoString(r.created_at),
+        completed_at: toIsoOrNull(r.completed_at),
+      };
+    });
+  }
+
+  async listRightsRequests(tenantId: string): Promise<RightsRequestView[]> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const res = await client.query<{
+        id: string;
+        principal_id: string;
+        type: RightsRequestType;
+        status: RightsRequestStatus;
+        summary: string;
+        received_at: string | Date;
+        due_at: string | Date;
+        closed_at: string | Date | null;
+        resolution_note: string | null;
+      }>(
+        `SELECT id, principal_id, type, status, summary, received_at, due_at, closed_at, resolution_note
+         FROM rights_request ORDER BY received_at DESC`,
+      );
+      return res.rows.map((r) => ({
+        id: r.id,
+        principal_id: r.principal_id,
+        type: r.type,
+        status: r.status,
+        summary: r.summary,
+        received_at: toIsoString(r.received_at),
+        due_at: toIsoString(r.due_at),
+        closed_at: toIsoOrNull(r.closed_at),
+        resolution_note: r.resolution_note,
+      }));
+    });
+  }
+
+  async createRightsRequest(
+    tenantId: string,
+    params: {
+      readonly id: string;
+      readonly principal_id: string;
+      readonly type: RightsRequestType;
+      readonly summary: string;
+      readonly actor: string;
+      readonly audit_entry_id: string;
+    },
+  ): Promise<RightsRequestView> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const nowIso = this.now().toISOString();
+      const dueIso = new Date(this.now().getTime() + 90 * 24 * 60 * 60 * 1000).toISOString();
+      const res = await client.query<{
+        id: string;
+        principal_id: string;
+        type: RightsRequestType;
+        status: RightsRequestStatus;
+        summary: string;
+        received_at: string | Date;
+        due_at: string | Date;
+        closed_at: string | Date | null;
+        resolution_note: string | null;
+      }>(
+        `INSERT INTO rights_request (id, tenant_id, principal_id, type, status, summary, received_at, due_at)
+         VALUES ($1, $2, $3, $4, 'open', $5, $6, $7)
+         RETURNING id, principal_id, type, status, summary, received_at, due_at, closed_at, resolution_note`,
+        [params.id, tenantId, params.principal_id, params.type, params.summary, nowIso, dueIso],
+      );
+      const r = res.rows[0]!;
+      await this.appendAuditInTx(client, tenantId, {
+        id: params.audit_entry_id,
+        actor: params.actor,
+        action: "rights_request.created",
+        entity: "rights_request",
+        entity_id: r.id,
+        metadata_json: { type: r.type, due_at: dueIso },
+        ts: nowIso,
+      });
+      return {
+        id: r.id,
+        principal_id: r.principal_id,
+        type: r.type,
+        status: r.status,
+        summary: r.summary,
+        received_at: toIsoString(r.received_at),
+        due_at: toIsoString(r.due_at),
+        closed_at: toIsoOrNull(r.closed_at),
+        resolution_note: r.resolution_note,
+      };
+    });
+  }
+
+  async updateRightsRequest(
+    tenantId: string,
+    id: string,
+    status: RightsRequestStatus,
+    resolutionNote: string | null,
+    actor: string,
+    auditEntryId: string,
+  ): Promise<RightsRequestView> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const nowIso = this.now().toISOString();
+      const closedAt = status === "resolved" || status === "rejected" ? nowIso : null;
+      const res = await client.query<{
+        id: string;
+        principal_id: string;
+        type: RightsRequestType;
+        status: RightsRequestStatus;
+        summary: string;
+        received_at: string | Date;
+        due_at: string | Date;
+        closed_at: string | Date | null;
+        resolution_note: string | null;
+      }>(
+        `UPDATE rights_request
+         SET status = $2, closed_at = $3, resolution_note = COALESCE($4, resolution_note)
+         WHERE id = $1
+         RETURNING id, principal_id, type, status, summary, received_at, due_at, closed_at, resolution_note`,
+        [id, status, closedAt, resolutionNote],
+      );
+      const r = res.rows[0];
+      if (!r) {
+        throw new TrustGateError(404, "rights_request_not_found", "Rights request not found.");
+      }
+      await this.appendAuditInTx(client, tenantId, {
+        id: auditEntryId,
+        actor,
+        action: `rights_request.${status}`,
+        entity: "rights_request",
+        entity_id: r.id,
+        metadata_json: { status },
+        ts: nowIso,
+      });
+      return {
+        id: r.id,
+        principal_id: r.principal_id,
+        type: r.type,
+        status: r.status,
+        summary: r.summary,
+        received_at: toIsoString(r.received_at),
+        due_at: toIsoString(r.due_at),
+        closed_at: toIsoOrNull(r.closed_at),
+        resolution_note: r.resolution_note,
+      };
+    });
+  }
+
+  async listBreaches(tenantId: string): Promise<BreachCaseView[]> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const res = await client.query<{
+        id: string;
+        title: string;
+        severity: BreachSeverity;
+        aware_at: string | Date;
+        affected_count: number;
+        board_initial_sent_at: string | Date | null;
+        individuals_intimated_at: string | Date | null;
+        board_report_due_at: string | Date;
+        board_report_sent_at: string | Date | null;
+        extension_until: string | Date | null;
+        status: BreachStatus;
+      }>(
+        `SELECT id, title, severity, aware_at, affected_count, board_initial_sent_at,
+                individuals_intimated_at, board_report_due_at, board_report_sent_at,
+                extension_until, status
+         FROM breach_case ORDER BY aware_at DESC`,
+      );
+      return res.rows.map((b) => this.mapBreachRow(b));
+    });
+  }
+
+  async createBreachCase(
+    tenantId: string,
+    params: {
+      readonly id: string;
+      readonly title: string;
+      readonly severity: BreachSeverity;
+      readonly aware_at: string;
+      readonly affected_count: number;
+      readonly summary?: string;
+      readonly actor: string;
+      readonly audit_entry_id: string;
+    },
+  ): Promise<BreachCaseView> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const awareIso = new Date(params.aware_at).toISOString();
+      const dueIso = new Date(new Date(awareIso).getTime() + 72 * 60 * 60 * 1000).toISOString();
+      const res = await client.query<{
+        id: string;
+        title: string;
+        severity: BreachSeverity;
+        aware_at: string | Date;
+        affected_count: number;
+        board_initial_sent_at: string | Date | null;
+        individuals_intimated_at: string | Date | null;
+        board_report_due_at: string | Date;
+        board_report_sent_at: string | Date | null;
+        extension_until: string | Date | null;
+        status: BreachStatus;
+      }>(
+        `INSERT INTO breach_case (id, tenant_id, title, severity, aware_at, affected_count, board_report_due_at, status, summary)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', $8)
+         RETURNING id, title, severity, aware_at, affected_count, board_initial_sent_at,
+                   individuals_intimated_at, board_report_due_at, board_report_sent_at,
+                   extension_until, status`,
+        [
+          params.id,
+          tenantId,
+          params.title,
+          params.severity,
+          awareIso,
+          params.affected_count,
+          dueIso,
+          params.summary ?? "",
+        ],
+      );
+      const b = res.rows[0]!;
+      await client.query(
+        `INSERT INTO outbox_event (tenant_id, topic, aggregate_type, aggregate_id, payload_json)
+         VALUES ($1, 'breach.open', 'breach_case', $2, $3::jsonb)`,
+        [tenantId, b.id, JSON.stringify({ breach_id: b.id, severity: b.severity, board_report_due_at: dueIso })],
+      );
+      await this.appendAuditInTx(client, tenantId, {
+        id: params.audit_entry_id,
+        actor: params.actor,
+        action: "breach.opened",
+        entity: "breach_case",
+        entity_id: b.id,
+        metadata_json: { severity: b.severity, affected_count: b.affected_count },
+        ts: this.now().toISOString(),
+      });
+      return this.mapBreachRow(b);
+    });
+  }
+
+  private mapBreachRow(b: {
+    id: string;
+    title: string;
+    severity: BreachSeverity;
+    aware_at: string | Date;
+    affected_count: number;
+    board_initial_sent_at: string | Date | null;
+    individuals_intimated_at: string | Date | null;
+    board_report_due_at: string | Date;
+    board_report_sent_at: string | Date | null;
+    extension_until: string | Date | null;
+    status: BreachStatus;
+  }): BreachCaseView {
+    const awareIso = toIsoString(b.aware_at);
+    const dueIso = toIsoString(b.board_report_due_at);
+    const extIso = toIsoOrNull(b.extension_until);
+    const sentIso = toIsoOrNull(b.board_report_sent_at);
+    const nowMs = this.now().getTime();
+    const elapsedHours = (nowMs - new Date(awareIso).getTime()) / (60 * 60 * 1000);
+    const effectiveDueMs = new Date(extIso ?? dueIso).getTime();
+    const alerts: ("24h" | "48h" | "60h" | "overdue")[] = [];
+    if (!sentIso) {
+      if (elapsedHours >= 24) alerts.push("24h");
+      if (elapsedHours >= 48) alerts.push("48h");
+      if (elapsedHours >= 60) alerts.push("60h");
+      if (nowMs > effectiveDueMs) alerts.push("overdue");
+    }
+    return {
+      id: b.id,
+      title: b.title,
+      severity: b.severity,
+      aware_at: awareIso,
+      affected_count: b.affected_count,
+      board_initial_sent_at: toIsoOrNull(b.board_initial_sent_at),
+      individuals_intimated_at: toIsoOrNull(b.individuals_intimated_at),
+      board_report_due_at: dueIso,
+      board_report_sent_at: sentIso,
+      extension_until: extIso,
+      status: b.status,
+      alerts,
+    };
+  }
+
+  async listNotifications(
+    tenantId: string,
+    consentId?: string,
+  ): Promise<NotificationDeliveryRecord[]> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const res = consentId
+        ? await client.query<{
+            id: string;
+            tenant_id: string;
+            consent_id: string;
+            channel: NotificationDeliveryRecord["channel"];
+            status: NotificationDeliveryRecord["status"];
+            attempts: number;
+            last_error: string | null;
+            receipt_text: string;
+            created_at: string | Date;
+            updated_at: string | Date;
+          }>(
+            `SELECT id, tenant_id, consent_id, channel, status, attempts, last_error,
+                    receipt_text, created_at, updated_at
+             FROM notification_delivery WHERE consent_id = $1 ORDER BY created_at DESC`,
+            [consentId],
+          )
+        : await client.query<{
+            id: string;
+            tenant_id: string;
+            consent_id: string;
+            channel: NotificationDeliveryRecord["channel"];
+            status: NotificationDeliveryRecord["status"];
+            attempts: number;
+            last_error: string | null;
+            receipt_text: string;
+            created_at: string | Date;
+            updated_at: string | Date;
+          }>(
+            `SELECT id, tenant_id, consent_id, channel, status, attempts, last_error,
+                    receipt_text, created_at, updated_at
+             FROM notification_delivery ORDER BY created_at DESC`,
+          );
+      return res.rows.map((n) => ({
+        id: n.id,
+        tenant_id: n.tenant_id,
+        consent_id: n.consent_id,
+        channel: n.channel,
+        status: n.status,
+        attempts: n.attempts,
+        last_error: n.last_error,
+        receipt_text: n.receipt_text,
+        created_at: toIsoString(n.created_at),
+        updated_at: toIsoString(n.updated_at),
+      }));
+    });
+  }
+
+  async getIdempotency(
+    tenantId: string,
+    key: string,
+  ): Promise<IdempotencyRecord | null> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const res = await client.query<{
+        tenant_id: string;
+        key: string;
+        method: string;
+        path: string;
+        request_hash: string;
+        status_code: number;
+        response_json: unknown;
+        created_at: string | Date;
+      }>(
+        `SELECT tenant_id, key, method, path, request_hash, status_code, response_json, created_at
+         FROM idempotency_key WHERE key = $1 LIMIT 1`,
+        [key],
+      );
+      const r = res.rows[0];
+      if (!r) return null;
+      return {
+        tenant_id: r.tenant_id,
+        key: r.key,
+        method: r.method,
+        path: r.path,
+        request_hash: r.request_hash,
+        status_code: r.status_code,
+        response_json: r.response_json,
+        created_at: toIsoString(r.created_at),
+      };
+    });
+  }
+
+  async setIdempotency(record: IdempotencyRecord): Promise<void> {
+    await withTenantTransaction(this.pool, record.tenant_id, async (client) => {
+      await client.query(
+        `INSERT INTO idempotency_key (tenant_id, key, method, path, request_hash, status_code, response_json)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+         ON CONFLICT (tenant_id, key) DO NOTHING`,
+        [
+          record.tenant_id,
+          record.key,
+          record.method,
+          record.path,
+          record.request_hash,
+          record.status_code,
+          JSON.stringify(record.response_json),
+        ],
+      );
+    });
+  }
+
+  async hasCmReplay(tenantId: string, nonceOrArtefactId: string): Promise<boolean> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT 1 FROM cm_replay_guard WHERE nonce_or_artefact_id = $1 LIMIT 1`,
+        [nonceOrArtefactId],
+      );
+      return res.rows.length > 0;
+    });
+  }
+
+  async recordCmReplay(tenantId: string, nonceOrArtefactId: string): Promise<void> {
+    await withTenantTransaction(this.pool, tenantId, async (client) => {
+      await client.query(
+        `INSERT INTO cm_replay_guard (tenant_id, nonce_or_artefact_id)
+         VALUES ($1, $2) ON CONFLICT (tenant_id, nonce_or_artefact_id) DO NOTHING`,
+        [tenantId, nonceOrArtefactId],
+      );
+    });
+  }
+
+  async saveOtpChallenge(challenge: OtpChallengeRecord): Promise<void> {
+    await withTenantTransaction(this.pool, challenge.tenant_id, async (client) => {
+      await client.query(
+        `INSERT INTO otp_challenge
+           (id, tenant_id, principal_id, purpose_id, notice_id, channel, code_hash, attempts, max_attempts, expires_at, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+        [
+          challenge.id,
+          challenge.tenant_id,
+          challenge.principal_id,
+          challenge.purpose_id,
+          challenge.notice_id,
+          challenge.channel,
+          challenge.code_hash,
+          challenge.attempts,
+          challenge.max_attempts,
+          challenge.expires_at,
+          challenge.status,
+        ],
+      );
     });
   }
 }

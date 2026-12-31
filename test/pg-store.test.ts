@@ -174,4 +174,191 @@ describe("PostgresTrustGateAdapter (RLS & fail-closed invariants)", () => {
     assert.ok(log.some((q) => q.sql.includes("INSERT INTO audit_log")));
     assert.equal(log[log.length - 1]?.sql, "COMMIT");
   });
+
+  it("supports full CRUD parity under RLS transactions (hub, create/approve, erasure, rights, breach, idempotency, replay)", async () => {
+    const { pool, log } = makeFakePool((sql) => {
+      if (sql.includes("FROM data_principal")) {
+        return {
+          rows: [
+            {
+              id: "prin-100234",
+              cbs_customer_id: "100234",
+              masked_mobile: "******7019",
+              language: "en",
+              kyc_status: "verified",
+              is_minor: false,
+              cache_epoch: 2,
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes("LEFT JOIN legal_hold_rule")) {
+        return {
+          rows: [
+            {
+              purpose_code: "AML_SCREENING",
+              title: "AML screening",
+              law_ref: "PMLA 2002 Sec. 12 (5 Years)",
+              description: "Statutory AML",
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (sql.startsWith("INSERT INTO consent (")) {
+        return {
+          rows: [
+            {
+              id: "C-5006",
+              purpose_code: "CREDIT_BUREAU_ENQUIRY",
+              purpose_title: "Credit bureau enquiry",
+              status: "active",
+              channel: "otp",
+              source: "direct",
+              cm_artefact_ref: null,
+              supersedes_consent_id: "C-5003",
+              notice_version: "v1.4-en",
+              granted_at: "2026-12-31T05:00:00Z",
+              withdrawn_at: null,
+              expires_at: "2027-06-30T05:00:00Z",
+              notification_flagged: false,
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (sql.startsWith("UPDATE consent c") && sql.includes("status = 'active'")) {
+        return {
+          rows: [
+            {
+              id: "C-5002",
+              principal_id: "prin-100234",
+              purpose_code: "CO_LENDING_SHARING",
+              purpose_title: "Co-lending",
+              channel: "print_handover",
+              source: "direct",
+              cm_artefact_ref: null,
+              supersedes_consent_id: null,
+              notice_version: "v1.0-en",
+              granted_at: "2026-12-31T05:00:00Z",
+              withdrawn_at: null,
+              expires_at: "2027-12-31T05:00:00Z",
+              notification_flagged: false,
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (sql.startsWith("UPDATE data_principal")) {
+        return { rows: [{ cache_epoch: 3 }], rowCount: 1 };
+      }
+      if (sql.startsWith("INSERT INTO rights_request")) {
+        return {
+          rows: [
+            {
+              id: "rr-1",
+              principal_id: "prin-100234",
+              type: "access",
+              status: "open",
+              summary: "Copy of records",
+              received_at: "2026-12-31T05:00:00Z",
+              due_at: "2027-03-31T05:00:00Z",
+              closed_at: null,
+              resolution_note: null,
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (sql.startsWith("INSERT INTO breach_case")) {
+        return {
+          rows: [
+            {
+              id: "br-1",
+              title: "SMS outage incident",
+              severity: "high",
+              aware_at: "2026-12-31T05:00:00Z",
+              affected_count: 10,
+              board_initial_sent_at: null,
+              individuals_intimated_at: null,
+              board_report_due_at: "2027-01-03T05:00:00Z",
+              board_report_sent_at: null,
+              extension_until: null,
+              status: "open",
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes("FROM cm_replay_guard")) {
+        return { rows: [{ "?column?": 1 }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+
+    const adapter = new PostgresTrustGateAdapter(pool);
+    const hub = await adapter.getPrincipalConsentHub("bank-001", "100234");
+    assert.equal(hub.principal.cbs_customer_id, "100234");
+    assert.equal(hub.notice_only_items[0]?.purpose_code, "AML_SCREENING");
+
+    const created = await adapter.createConsent("bank-001", {
+      id: "C-5006",
+      principal_id: "prin-100234",
+      purpose_id: "pur-cb",
+      purpose_code: "CREDIT_BUREAU_ENQUIRY",
+      notice_id: "not-cb-v14-en",
+      status: "active",
+      channel: "otp",
+      source: "direct",
+      supersedes_consent_id: "C-5003",
+      actor: "OFF-104",
+      audit_entry_id: "aud-create-1",
+    });
+    assert.equal(created.consent.id, "C-5006");
+    assert.equal(created.newEpoch, 3);
+
+    const approved = await adapter.approveConsentAtomic(
+      "bank-001",
+      "C-5002",
+      "OFF-104",
+      "2027-12-31T05:00:00Z",
+      "aud-app-1",
+    );
+    assert.equal(approved.consent.status, "active");
+
+    await assert.rejects(() =>
+      adapter.updateErasureTask(
+        "bank-001",
+        "er-1",
+        { status: "held", held_by_rule_id: "lh-pmla-5yr", hold_reason: "   " },
+        "OFF-104",
+        "aud-er-1",
+      ),
+    );
+
+    const rr = await adapter.createRightsRequest("bank-001", {
+      id: "rr-1",
+      principal_id: "prin-100234",
+      type: "access",
+      summary: "Copy of records",
+      actor: "OFF-104",
+      audit_entry_id: "aud-rr-1",
+    });
+    assert.equal(rr.status, "open");
+
+    const br = await adapter.createBreachCase("bank-001", {
+      id: "br-1",
+      title: "SMS outage incident",
+      severity: "high",
+      aware_at: "2026-12-31T05:00:00Z",
+      affected_count: 10,
+      actor: "OFF-104",
+      audit_entry_id: "aud-br-1",
+    });
+    assert.equal(br.status, "open");
+
+    assert.equal(await adapter.hasCmReplay("bank-001", "nonce-1"), true);
+    assert.ok(log.every((entry) => entry.sql !== "UPDATE consent_event"));
+  });
 });

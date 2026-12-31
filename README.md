@@ -1,5 +1,7 @@
 # TrustGate
 
+[![TrustGate CI](https://github.com/Tani-2005/trustgate/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Tani-2005/trustgate/actions/workflows/ci.yml)
+
 **AI-Assisted DPDP Consent Management Platform (v1.0)** — designed for Indian banks, co-operative banks, and CBS vendors against the **DPDP Act, 2023 & DPDP Rules, 2025**.
 
 > **Core Architectural Law:** AI drafts and explains; deterministic code decides and enforces. Every consent check, state transition, validator gate, and audit hash runs reliably with `LLM_ENABLED=false`.
@@ -68,3 +70,13 @@ npm run dev -- --port 3000 --host 127.0.0.1
 docker compose up -d
 docker exec -i trustgate-postgres psql -U postgres -d trustgate -v ON_ERROR_STOP=1 < db/verify-invariants.sql
 ```
+
+---
+
+## Security & UAT Boundary Notes
+
+For bank and CBS pilot walkthroughs:
+
+- **`DEMO_OTP_CODE`** is honored **only** when `TRUSTGATE_ENV=uat` and ignored unconditionally in `production`.
+- **`POST /v1/audit/tamper`** and **`POST /v1/admin/service-toggle`** return `403 uat_only_endpoint` when `TRUSTGATE_ENV=production`.
+- **PostgreSQL Runtime Role:** Production deployments must connect via non-superuser role `trustgate_app` (see `db/schema.sql` and `db/verify-invariants.sql`) so `FORCE ROW LEVEL SECURITY` and revoked `UPDATE`/`DELETE`/`TRUNCATE` privileges on `consent_event` and `audit_log` are always enforced.
