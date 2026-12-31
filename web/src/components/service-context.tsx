@@ -2,11 +2,12 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState } 
 
 import { api, ApiError, type HealthResponse } from "@/lib/api";
 
-type ServiceStatus = "online" | "stopped" | "unavailable";
+export type ServiceStatus = "online" | "stopped" | "unavailable";
 
 interface ServiceContextValue {
   status: ServiceStatus;
   health: HealthResponse | null;
+  llmEnabled: boolean | null;
   refreshHealth: () => Promise<void>;
   reportError: (error: unknown) => void;
 }
@@ -14,11 +15,11 @@ interface ServiceContextValue {
 const ServiceContext = createContext<ServiceContextValue | null>(null);
 
 function statusFromHealth(health: HealthResponse): ServiceStatus {
-  if (health.consent_service_enabled === false || health.service_enabled === false) {
+  if (health.consent_service_enabled === false) {
     return "stopped";
   }
-  const status = health.status?.toLowerCase();
-  if (status && ["stopped", "offline", "disabled", "fail_closed"].includes(status)) {
+  const normalized = health.status?.toLowerCase();
+  if (normalized === "degraded") {
     return "stopped";
   }
   return "online";
@@ -41,7 +42,7 @@ export function ServiceProvider({ children }: { children: React.ReactNode }) {
 
   const reportError = useCallback((error: unknown) => {
     if (error instanceof ApiError && error.unavailable) {
-      setStatus("unavailable");
+      setStatus(error.code === "service_unavailable" ? "stopped" : "unavailable");
     }
   }, []);
 
@@ -51,9 +52,11 @@ export function ServiceProvider({ children }: { children: React.ReactNode }) {
     return () => window.clearInterval(timer);
   }, [refreshHealth]);
 
+  const llmEnabled = health ? health.llm_enabled : null;
+
   const value = useMemo(
-    () => ({ status, health, refreshHealth, reportError }),
-    [health, refreshHealth, reportError, status],
+    () => ({ status, health, llmEnabled, refreshHealth, reportError }),
+    [health, llmEnabled, refreshHealth, reportError, status],
   );
 
   return <ServiceContext.Provider value={value}>{children}</ServiceContext.Provider>;

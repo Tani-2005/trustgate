@@ -1,0 +1,323 @@
+import { createFileRoute } from "@tanstack/react-router";
+import { useCallback, useEffect, useState } from "react";
+
+import { ConsoleShell } from "@/components/console-shell";
+import { useConsentService } from "@/components/service-context";
+import { formatDateTime } from "@/components/status-pill";
+import {
+  api,
+  isFixtureMode,
+  type ConsentCheckEnvelope,
+  type NotificationDeliveryItem,
+} from "@/lib/api";
+import { fixtureNotifications } from "@/lib/fixtures";
+
+export const Route = createFileRoute("/status")({
+  validateSearch: (search: Record<string, unknown>): { fixture?: "1" } =>
+    search["fixture"] === "1" ? { fixture: "1" } : {},
+  component: StatusCheckConsole,
+});
+
+const CHECK_PURPOSES = [
+  "CREDIT_BUREAU_ENQUIRY",
+  "MARKETING_WHATSAPP",
+  "AML_SCREENING",
+  "CO_LENDING_SHARING",
+] as const;
+
+function StatusCheckConsole() {
+  const search = Route.useSearch();
+  const fixtureMode = isFixtureMode(search);
+  const service = useConsentService();
+
+  const [notifications, setNotifications] = useState<NotificationDeliveryItem[]>([]);
+  const [notifError, setNotifError] = useState<string | null>(null);
+  const [checkPrincipal, setCheckPrincipal] = useState("100234");
+  const [checkResult, setCheckResult] = useState<{
+    purpose: string;
+    envelope: ConsentCheckEnvelope;
+  } | null>(null);
+  const [checkError, setCheckError] = useState<string | null>(null);
+  const [checkingPurpose, setCheckingPurpose] = useState<string | null>(null);
+  const [toggleBusy, setToggleBusy] = useState(false);
+  const [toggleError, setToggleError] = useState<string | null>(null);
+  const [announcement, setAnnouncement] = useState("");
+
+  const loadNotifications = useCallback(async () => {
+    setNotifError(null);
+    if (fixtureMode) {
+      setNotifications(fixtureNotifications.items);
+      return;
+    }
+    try {
+      const res = await api.notifications();
+      setNotifications(res.items);
+    } catch (err) {
+      service.reportError(err);
+      setNotifError(err instanceof Error ? err.message : "Failed to load notifications.");
+    }
+  }, [fixtureMode, service]);
+
+  useEffect(() => {
+    void loadNotifications();
+  }, [loadNotifications]);
+
+  async function runCheck(purpose: string) {
+    if (fixtureMode) return;
+    setCheckingPurpose(purpose);
+    setCheckError(null);
+    try {
+      const envelope = await api.checkConsent(checkPrincipal.trim() || "100234", purpose);
+      setCheckResult({ purpose, envelope });
+      setAnnouncement(
+        `Check ${purpose}: allowed ${String(envelope.data.allowed)}, basis ${envelope.data.basis}.`,
+      );
+      if (envelope.httpStatus === 503) {
+        await service.refreshHealth();
+      }
+    } catch (err) {
+      service.reportError(err);
+      setCheckResult(null);
+      setCheckError(err instanceof Error ? err.message : "Check API request failed.");
+    } finally {
+      setCheckingPurpose(null);
+    }
+  }
+
+  async function toggleService() {
+    if (fixtureMode) return;
+    setToggleBusy(true);
+    setToggleError(null);
+    try {
+      const nextEnabled = service.status !== "online";
+      const res = await api.setConsentServiceEnabled(nextEnabled);
+      await service.refreshHealth();
+      setAnnouncement(
+        res.consent_service_enabled
+          ? "Consent service started."
+          : "Consent service stopped (fail-closed).",
+      );
+    } catch (err) {
+      service.reportError(err);
+      setToggleError(err instanceof Error ? err.message : "Toggle failed.");
+    } finally {
+      setToggleBusy(false);
+    }
+  }
+
+  const flaggedDelivery = notifications.find(
+    (n) => n.status === "retrying" || n.status === "failed",
+  );
+
+  return (
+    <ConsoleShell
+      page="status"
+      fixtureMode={fixtureMode}
+      title="Status, Receipts & Enforcement Console"
+      description="Inspect lifecycle outcomes, decoupled notification retries, and test live fail-closed /v1/consents/check enforcement."
+    >
+      <div aria-live="polite" className="sr-only">
+        {announcement}
+      </div>
+
+      {/* Outcome Card */}
+      <section className="panel" aria-label="Lifecycle outcome">
+        <div className="panel-header">
+          <h2 className="panel-title">Outcome Highlight</h2>
+          <span className="status-pill status-pill--flagged">Active (flagged)</span>
+        </div>
+        <div className="panel-body">
+          {flaggedDelivery ? (
+            <div className="warn-banner">
+              <strong>
+                Consent <span className="mono">{flaggedDelivery.consent_id}</span> — Active
+                (flagged)
+              </strong>
+              <p className="mt-1">
+                Consent active. Notification failed, retry queued. Delivery failures never roll back
+                an active consent.
+              </p>
+              <p className="mono text-xs mt-1">
+                Channel: {flaggedDelivery.channel.toUpperCase()} · Attempts:{" "}
+                {flaggedDelivery.attempts} · Error: {flaggedDelivery.last_error ?? "—"}
+              </p>
+            </div>
+          ) : (
+            <div className="info-banner">
+              All queued receipt notifications have been delivered. Trigger a simulated SMS outage
+              on Screen 1 to inspect <strong>Active (flagged)</strong> behavior.
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Live Check API Bar */}
+      <section className="panel" aria-label="Live enforcement check API">
+        <div className="panel-header">
+          <h2 className="panel-title">Live Check API Enforcement Gate</h2>
+          <div className="flex items-center gap-2">
+            <label htmlFor="check-principal-input" className="text-xs font-semibold text-slate-600">
+              Principal
+            </label>
+            <input
+              id="check-principal-input"
+              className="field-input mono w-28 py-1"
+              value={checkPrincipal}
+              onChange={(e) => setCheckPrincipal(e.target.value)}
+            />
+            <button
+              type="button"
+              className={
+                service.status === "online" ? "btn btn--danger btn--sm" : "btn btn--primary btn--sm"
+              }
+              disabled={fixtureMode || toggleBusy}
+              onClick={() => void toggleService()}
+            >
+              {service.status === "online"
+                ? "Stop consent service"
+                : "Start consent service"}
+            </button>
+          </div>
+        </div>
+        <div className="panel-body space-y-3">
+          <div className="flex flex-wrap gap-2">
+            {CHECK_PURPOSES.map((purpose) => (
+              <button
+                key={purpose}
+                type="button"
+                className="btn btn--secondary mono"
+                disabled={fixtureMode || checkingPurpose !== null}
+                onClick={() => void runCheck(purpose)}
+              >
+                {checkingPurpose === purpose ? "Checking..." : purpose}
+              </button>
+            ))}
+          </div>
+
+          {toggleError && (
+            <div className="error-banner" role="alert">
+              {toggleError}
+            </div>
+          )}
+          {checkError && (
+            <div className="error-banner" role="alert">
+              {checkError}
+            </div>
+          )}
+
+          {checkResult && (
+            <div
+              className={
+                checkResult.envelope.data.allowed ? "info-banner" : "error-banner"
+              }
+              role="status"
+              aria-live="polite"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <strong className="mono">{checkResult.purpose}</strong>{" "}
+                  <span
+                    className={`status-pill ${
+                      checkResult.envelope.data.allowed
+                        ? "status-pill--active"
+                        : "status-pill--failed"
+                    }`}
+                  >
+                    {checkResult.envelope.data.allowed ? "ALLOWED" : "BLOCKED"}
+                  </span>{" "}
+                  <span className="mono text-xs">
+                    HTTP {checkResult.envelope.httpStatus} · basis={checkResult.envelope.data.basis}
+                    {" · "}consent_id={checkResult.envelope.data.consent_id ?? "null"}
+                    {" · "}notice={checkResult.envelope.data.notice_version ?? "null"}
+                    {checkResult.envelope.data.reason
+                      ? ` · reason=${checkResult.envelope.data.reason}`
+                      : ""}
+                  </span>
+                </div>
+                <span className="mono text-xs">
+                  {formatDateTime(checkResult.envelope.data.checked_at)}
+                </span>
+              </div>
+              <details className="mt-2">
+                <summary className="cursor-pointer text-xs font-semibold">Raw JSON response</summary>
+                <pre className="code-block mt-1">
+                  {JSON.stringify(checkResult.envelope.data, null, 2)}
+                </pre>
+              </details>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Receipt & Notification Feed */}
+      <section className="panel" aria-label="Receipt and notification feed">
+        <div className="panel-header">
+          <h2 className="panel-title">Receipts &amp; Channel Delivery Queue</h2>
+          <button
+            type="button"
+            className="btn btn--secondary btn--sm"
+            onClick={() => void loadNotifications()}
+          >
+            Refresh
+          </button>
+        </div>
+        {notifError && (
+          <div className="error-banner m-3" role="alert">
+            {notifError}
+          </div>
+        )}
+        <div className="overflow-x-auto">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Consent &amp; Channel</th>
+                <th>Status</th>
+                <th>Validated Receipt Preview</th>
+                <th>Updated</th>
+              </tr>
+            </thead>
+            <tbody>
+              {notifications.length === 0 && (
+                <tr>
+                  <td colSpan={4} className="text-slate-500">
+                    No notification deliveries queued yet.
+                  </td>
+                </tr>
+              )}
+              {notifications.map((n) => (
+                <tr key={n.id}>
+                  <td>
+                    <div className="mono font-semibold">{n.consent_id}</div>
+                    <div className="text-xs uppercase text-slate-600">
+                      {n.channel} · attempts: {n.attempts}
+                    </div>
+                  </td>
+                  <td>
+                    <span
+                      className={`status-pill ${
+                        n.status === "sent"
+                          ? "status-pill--active"
+                          : n.status === "retrying"
+                            ? "status-pill--flagged"
+                            : "status-pill--failed"
+                      }`}
+                    >
+                      {n.status}
+                    </span>
+                    {n.last_error && (
+                      <div className="text-xs text-red-800 mt-1">{n.last_error}</div>
+                    )}
+                  </td>
+                  <td className="max-w-lg text-xs text-slate-700">{n.receipt_text}</td>
+                  <td className="mono text-xs text-slate-500">
+                    {formatDateTime(n.updated_at)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </ConsoleShell>
+  );
+}
