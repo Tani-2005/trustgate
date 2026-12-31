@@ -1,5 +1,12 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useCallback, useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  Power,
+  RefreshCw,
+  ShieldCheck,
+  Zap,
+} from "lucide-react";
 
 import { ConsoleShell } from "@/components/console-shell";
 import { useConsentService } from "@/components/service-context";
@@ -19,10 +26,10 @@ export const Route = createFileRoute("/status")({
 });
 
 const CHECK_PURPOSES = [
-  "CREDIT_BUREAU_ENQUIRY",
-  "MARKETING_WHATSAPP",
-  "AML_SCREENING",
-  "CO_LENDING_SHARING",
+  { code: "CREDIT_BUREAU_ENQUIRY", label: "Credit bureau enquiry (consent)" },
+  { code: "MARKETING_WHATSAPP", label: "WhatsApp promotions (consent)" },
+  { code: "AML_SCREENING", label: "AML screening (legal_obligation)" },
+  { code: "CO_LENDING_SHARING", label: "Co-lending sharing (consent)" },
 ] as const;
 
 function StatusCheckConsole() {
@@ -123,7 +130,10 @@ function StatusCheckConsole() {
       {/* Outcome Card */}
       <section className="panel" aria-label="Lifecycle outcome">
         <div className="panel-header">
-          <h2 className="panel-title">Outcome Highlight</h2>
+          <h2 className="panel-title">
+            <AlertTriangle className="h-4 w-4 text-amber-600" aria-hidden="true" />
+            Outcome Highlight
+          </h2>
           <span className="status-pill status-pill--flagged">Active (flagged)</span>
         </div>
         <div className="panel-body">
@@ -154,8 +164,11 @@ function StatusCheckConsole() {
       {/* Live Check API Bar */}
       <section className="panel" aria-label="Live enforcement check API">
         <div className="panel-header">
-          <h2 className="panel-title">Live Check API Enforcement Gate</h2>
-          <div className="flex items-center gap-2">
+          <h2 className="panel-title">
+            <Zap className="h-4 w-4 text-teal-700" aria-hidden="true" />
+            Live Check API Enforcement Gate
+          </h2>
+          <div className="flex flex-wrap items-center gap-2">
             <label htmlFor="check-principal-input" className="text-xs font-semibold text-slate-600">
               Principal
             </label>
@@ -168,11 +181,12 @@ function StatusCheckConsole() {
             <button
               type="button"
               className={
-                service.status === "online" ? "btn btn--danger btn--sm" : "btn btn--primary btn--sm"
+                service.status === "online" ? "btn btn--danger btn--sm" : "btn btn--teal btn--sm"
               }
               disabled={fixtureMode || toggleBusy}
               onClick={() => void toggleService()}
             >
+              <Power className="h-3.5 w-3.5" aria-hidden="true" />
               {service.status === "online"
                 ? "Stop consent service"
                 : "Start consent service"}
@@ -180,16 +194,19 @@ function StatusCheckConsole() {
           </div>
         </div>
         <div className="panel-body space-y-3">
-          <div className="flex flex-wrap gap-2">
-            {CHECK_PURPOSES.map((purpose) => (
+          <div className="check-grid">
+            {CHECK_PURPOSES.map(({ code, label }) => (
               <button
-                key={purpose}
+                key={code}
                 type="button"
-                className="btn btn--secondary mono"
+                className="check-tile"
                 disabled={fixtureMode || checkingPurpose !== null}
-                onClick={() => void runCheck(purpose)}
+                onClick={() => void runCheck(code)}
               >
-                {checkingPurpose === purpose ? "Checking..." : purpose}
+                <span className="mono text-xs font-semibold text-slate-900">
+                  {checkingPurpose === code ? "Checking..." : code}
+                </span>
+                <span className="text-[11px] text-slate-500">{label}</span>
               </button>
             ))}
           </div>
@@ -208,7 +225,7 @@ function StatusCheckConsole() {
           {checkResult && (
             <div
               className={
-                checkResult.envelope.data.allowed ? "info-banner" : "error-banner"
+                checkResult.envelope.data.allowed ? "success-banner" : "error-banner"
               }
               role="status"
               aria-live="polite"
@@ -252,12 +269,16 @@ function StatusCheckConsole() {
       {/* Receipt & Notification Feed */}
       <section className="panel" aria-label="Receipt and notification feed">
         <div className="panel-header">
-          <h2 className="panel-title">Receipts &amp; Channel Delivery Queue</h2>
+          <h2 className="panel-title">
+            <ShieldCheck className="h-4 w-4 text-teal-700" aria-hidden="true" />
+            Receipts &amp; Channel Delivery Queue
+          </h2>
           <button
             type="button"
             className="btn btn--secondary btn--sm"
             onClick={() => void loadNotifications()}
           >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
             Refresh
           </button>
         </div>

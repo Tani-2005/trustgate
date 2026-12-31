@@ -1,7 +1,16 @@
 import type { ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
+import {
+  Activity,
+  FileLock2,
+  FlaskConical,
+  RefreshCw,
+  ServerOff,
+  ShieldCheck,
+} from "lucide-react";
 
 import { useConsentService } from "@/components/service-context";
+import { TrustGateLogo } from "@/components/trustgate-logo";
 import { API_BASE_URL, OFFICER_ID, TENANT_ID } from "@/lib/api";
 
 export type ConsolePage = "consents" | "status" | "ops";
@@ -31,14 +40,11 @@ export function ConsoleShell({
         Skip to main content
       </a>
       <header className="console-header">
+        <div className="console-header-accent" aria-hidden="true" />
         <div className="console-topline">
-          <div className="brand-lockup" aria-label="TrustGate consent management console">
-            <span className="brand-mark" aria-hidden="true">TG</span>
-            <div>
-              <span className="brand-name">TrustGate</span>
-              <span className="brand-caption">DPDP Consent Operations</span>
-            </div>
-          </div>
+          <Link to="/" search={fixtureSearch} className="no-underline">
+            <TrustGateLogo />
+          </Link>
           <div className="operator-context" aria-label="Current operator and tenant">
             <span className="context-chip">
               <span>Tenant</span>
@@ -55,7 +61,12 @@ export function ConsoleShell({
               <span className="service-dot" aria-hidden="true" />
               {serviceOnline ? "Online" : "Stopped — Fail Closed"}
             </span>
-            {fixtureMode && <span className="fixture-chip">FIXTURE MODE</span>}
+            {fixtureMode && (
+              <span className="fixture-chip inline-flex items-center gap-1">
+                <FlaskConical className="h-3 w-3" aria-hidden="true" />
+                FIXTURE MODE
+              </span>
+            )}
           </div>
         </div>
         <nav className="primary-nav" aria-label="Primary navigation">
@@ -65,6 +76,7 @@ export function ConsoleShell({
             className={page === "consents" ? "nav-link nav-link--active" : "nav-link"}
             aria-current={page === "consents" ? "page" : undefined}
           >
+            <ShieldCheck className="h-4 w-4" aria-hidden="true" />
             Consents
           </Link>
           <Link
@@ -73,6 +85,7 @@ export function ConsoleShell({
             className={page === "status" ? "nav-link nav-link--active" : "nav-link"}
             aria-current={page === "status" ? "page" : undefined}
           >
+            <Activity className="h-4 w-4" aria-hidden="true" />
             Status &amp; Check
           </Link>
           <Link
@@ -81,6 +94,7 @@ export function ConsoleShell({
             className={page === "ops" ? "nav-link nav-link--active" : "nav-link"}
             aria-current={page === "ops" ? "page" : undefined}
           >
+            <FileLock2 className="h-4 w-4" aria-hidden="true" />
             Ops &amp; Proof
           </Link>
         </nav>
@@ -89,7 +103,9 @@ export function ConsoleShell({
       <main id="main-content" className="console-main" tabIndex={-1}>
         {service.status !== "online" && (
           <section className="outage-banner" role="alert" aria-live="assertive">
-            <div className="outage-symbol" aria-hidden="true">!</div>
+            <div className="outage-symbol" aria-hidden="true">
+              <ServerOff className="h-4 w-4" />
+            </div>
             <div>
               <strong>
                 {service.status === "stopped"
@@ -107,17 +123,18 @@ export function ConsoleShell({
               className="btn btn--secondary btn--sm"
               onClick={() => void service.refreshHealth()}
             >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
               Retry health
             </button>
           </section>
         )}
         {fixtureMode && (
           <section className="fixture-banner" role="status" aria-label="Fixture data notice">
-            <strong>FIXTURE MODE</strong>
-            <span>
-              Synthetic customer-100234 preview loaded via <code>?fixture=1</code>. Live API
-              mutations are disabled.
-            </span>
+            <FlaskConical className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <div>
+              <strong>FIXTURE MODE</strong> — Synthetic customer-100234 preview loaded via{" "}
+              <code className="mono">?fixture=1</code>. Live API mutations are disabled.
+            </div>
           </section>
         )}
         <div className="page-heading">
@@ -127,7 +144,7 @@ export function ConsoleShell({
             <p>{description}</p>
           </div>
           <div className="heading-meta">
-            <span className="meta-label">API TARGET</span>
+            <span className="meta-label">API ENDPOINT</span>
             <span className="mono">{API_BASE_URL}</span>
           </div>
         </div>
@@ -136,9 +153,15 @@ export function ConsoleShell({
       <footer className="console-footer">
         <span>
           TrustGate <span className="footer-separator">/</span> DPDP Act 2023 &amp; Rules 2025
+          <span className="footer-separator">/</span> Core Law: deterministic code decides &amp; enforces
         </span>
         <span className="mono">
-          LLM: {service.llmEnabled === null ? "UNKNOWN" : service.llmEnabled ? "ENABLED" : "deterministic_off"}
+          LLM:{" "}
+          {service.llmEnabled === null
+            ? "UNKNOWN"
+            : service.llmEnabled
+              ? "ENABLED"
+              : "deterministic_off"}
         </span>
       </footer>
     </div>

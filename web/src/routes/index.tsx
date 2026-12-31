@@ -1,5 +1,17 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
+import {
+  Ban,
+  CheckCircle2,
+  Eye,
+  Lock,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Scale,
+  Search,
+  Sparkles,
+} from "lucide-react";
 
 import { ConsoleShell } from "@/components/console-shell";
 import { useConsentService } from "@/components/service-context";
@@ -467,41 +479,26 @@ function CustomerConsentHub() {
               />
             </div>
             <button type="submit" className="btn btn--secondary">
+              <Search className="h-3.5 w-3.5" aria-hidden="true" />
               Lookup
             </button>
           </form>
 
           {hub && (
-            <div className="flex flex-wrap items-center gap-3 text-sm">
-              <div className="font-semibold text-slate-900">
-                <span className="mono">{hub.principal.cbs_customer_id}</span>
-                {" · "}
-                <span className="mono">{hub.principal.masked_mobile}</span>
-                {" · "}
-                <span>Lang: {hub.principal.language.toUpperCase()}</span>
-                {" · "}
-                <span className="status-pill status-pill--active">
-                  KYC {hub.principal.kyc_status}
-                </span>
-                {" · "}
-                <span className="mono text-xs text-slate-500">
-                  epoch={hub.principal.cache_epoch}
-                </span>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                <span className="status-pill status-pill--active">
-                  Active {hub.principal.counts.active}
-                </span>
-                <span className="status-pill status-pill--pending">
-                  Pending {hub.principal.counts.pending}
-                </span>
-                <span className="status-pill status-pill--expired">
-                  Expired {hub.principal.counts.expired}
-                </span>
-                <span className="status-pill status-pill--withdrawn">
-                  Withdrawn {hub.principal.counts.withdrawn}
-                </span>
-              </div>
+            <div className="flex flex-wrap items-center gap-2.5 text-sm">
+              <span className="mono font-bold text-slate-900">
+                CIF {hub.principal.cbs_customer_id}
+              </span>
+              <span className="text-slate-300">·</span>
+              <span className="mono text-slate-700">{hub.principal.masked_mobile}</span>
+              <span className="text-slate-300">·</span>
+              <span className="text-xs font-medium text-slate-600">
+                Lang: {hub.principal.language.toUpperCase()}
+              </span>
+              <span className="status-pill status-pill--active">
+                KYC {hub.principal.kyc_status}
+              </span>
+              <span className="hash-pill">epoch={hub.principal.cache_epoch}</span>
             </div>
           )}
 
@@ -512,19 +509,42 @@ function CustomerConsentHub() {
               disabled={!hub || fixtureMode}
               onClick={() => setAiOpen(true)}
             >
+              <Sparkles className="h-3.5 w-3.5 text-teal-700" aria-hidden="true" />
               AI Assist
             </button>
             <button
               type="button"
-              className="btn btn--primary"
+              className="btn btn--teal"
               disabled={!hub || fixtureMode}
               onClick={() => openInitiateModal()}
             >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
               Initiate Consent
             </button>
           </div>
         </div>
       </section>
+
+      {hub && (
+        <section className="kpi-grid" aria-label="Consent status summary">
+          <div className="kpi-card kpi-card--active">
+            <span className="kpi-label">Active Consents</span>
+            <span className="kpi-value">{hub.principal.counts.active}</span>
+          </div>
+          <div className="kpi-card kpi-card--pending">
+            <span className="kpi-label">Pending Approval / OTP</span>
+            <span className="kpi-value">{hub.principal.counts.pending}</span>
+          </div>
+          <div className="kpi-card kpi-card--expired">
+            <span className="kpi-label">Expired (Immutable)</span>
+            <span className="kpi-value">{hub.principal.counts.expired}</span>
+          </div>
+          <div className="kpi-card kpi-card--withdrawn">
+            <span className="kpi-label">Withdrawn</span>
+            <span className="kpi-value">{hub.principal.counts.withdrawn}</span>
+          </div>
+        </section>
+      )}
 
       {errorMessage && (
         <div className="error-banner" role="alert">
@@ -601,6 +621,7 @@ function CustomerConsentHub() {
             onClick={() => void loadHub(activeCif)}
             disabled={loading}
           >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
             {loading ? "Refreshing..." : "Refresh"}
           </button>
         </div>
@@ -625,7 +646,14 @@ function CustomerConsentHub() {
                 </tr>
               )}
               {hub?.consents.map((consent) => (
-                <tr key={consent.id}>
+                <tr
+                  key={consent.id}
+                  className={
+                    consent.status === "active" && consent.notification_flagged
+                      ? "row-flagged"
+                      : undefined
+                  }
+                >
                   <td>
                     <div className="font-semibold text-slate-900">{consent.purpose_title}</div>
                     <div className="mono text-xs text-slate-500">
@@ -668,6 +696,7 @@ function CustomerConsentHub() {
                           disabled={fixtureMode || busyConsentId === consent.id}
                           onClick={() => void handleWithdraw(consent)}
                         >
+                          <Ban className="h-3 w-3" aria-hidden="true" />
                           Withdraw
                         </button>
                       )}
@@ -678,6 +707,7 @@ function CustomerConsentHub() {
                           disabled={fixtureMode || busyConsentId === consent.id}
                           onClick={() => void handleApprove(consent)}
                         >
+                          <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
                           Approve
                         </button>
                       )}
@@ -693,6 +723,7 @@ function CustomerConsentHub() {
                             })
                           }
                         >
+                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
                           Renew
                         </button>
                       )}
@@ -701,6 +732,7 @@ function CustomerConsentHub() {
                         className="btn btn--secondary btn--sm"
                         onClick={() => void openDetails(consent)}
                       >
+                        <Eye className="h-3 w-3" aria-hidden="true" />
                         Details
                       </button>
                     </div>
@@ -714,16 +746,25 @@ function CustomerConsentHub() {
 
       {/* Notice-Only Strip */}
       <section className="notice-strip" aria-label="Legal obligations notice-only strip">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="panel-title">Notice-Only — Statutory Legal Obligations</h2>
-          <span className="status-pill status-pill--withdrawn">No Withdraw Action</span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="panel-title">
+            <Scale className="h-4 w-4 text-slate-600" aria-hidden="true" />
+            Notice-Only — Statutory Legal Obligations
+          </h2>
+          <span className="status-pill status-pill--withdrawn">
+            <Lock className="h-3 w-3" aria-hidden="true" />
+            No Withdraw Action
+          </span>
         </div>
         <div className="notice-strip-grid">
           {(hub?.notice_only_items ?? []).map((item) => (
             <article key={item.purpose_code} className="notice-only-card">
-              <div className="font-semibold text-slate-900">{item.title}</div>
-              <div className="mono text-xs text-slate-500 mt-0.5">{item.law_ref}</div>
-              <p className="text-xs text-slate-600 mt-1.5">{item.description}</p>
+              <div className="flex items-start justify-between gap-2">
+                <div className="font-semibold text-slate-900">{item.title}</div>
+                <Lock className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+              </div>
+              <div className="hash-pill mt-1.5">{item.law_ref}</div>
+              <p className="text-xs text-slate-600 mt-2">{item.description}</p>
             </article>
           ))}
         </div>

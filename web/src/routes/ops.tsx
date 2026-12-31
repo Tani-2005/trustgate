@@ -1,5 +1,12 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import {
+  FileCheck2,
+  FlaskConical,
+  Link2,
+  ShieldAlert,
+  ShieldCheck,
+} from "lucide-react";
 
 import { ConsoleShell } from "@/components/console-shell";
 import { useConsentService } from "@/components/service-context";
@@ -251,14 +258,18 @@ function OpsProofConsole() {
         <TabsContent value="audit" className="space-y-3">
           <section className="panel">
             <div className="panel-header">
-              <h2 className="panel-title">SHA-256 Hash-Linked Audit Log</h2>
+              <h2 className="panel-title">
+                <Link2 className="h-4 w-4 text-teal-700" aria-hidden="true" />
+                SHA-256 Hash-Linked Audit Log
+              </h2>
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  className="btn btn--primary btn--sm"
+                  className="btn btn--teal btn--sm"
                   disabled={fixtureMode}
                   onClick={() => void handleVerifyAudit()}
                 >
+                  <FileCheck2 className="h-3.5 w-3.5" aria-hidden="true" />
                   Verify audit chain
                 </button>
                 <button
@@ -267,6 +278,7 @@ function OpsProofConsole() {
                   disabled={fixtureMode || auditItems.length === 0}
                   onClick={() => void handleSimulateTamper()}
                 >
+                  <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
                   Simulate row tamper (UAT)
                 </button>
               </div>
@@ -274,15 +286,22 @@ function OpsProofConsole() {
 
             {auditVerify && (
               <div
-                className={auditVerify.valid ? "info-banner m-3" : "error-banner m-3"}
+                className={auditVerify.valid ? "success-banner m-3" : "error-banner m-3"}
                 role="status"
                 aria-live="polite"
               >
-                <strong>
-                  {auditVerify.valid
-                    ? `Audit Chain VERIFIED (${auditVerify.checked_count} entries)`
-                    : `Audit Chain BROKEN at ${auditVerify.broken_id ?? "unknown"} (${auditVerify.reason})`}
-                </strong>
+                <div className="flex items-center gap-2">
+                  {auditVerify.valid ? (
+                    <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <ShieldAlert className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  )}
+                  <strong>
+                    {auditVerify.valid
+                      ? `Audit Chain VERIFIED (${auditVerify.checked_count} entries)`
+                      : `Audit Chain BROKEN at ${auditVerify.broken_id ?? "unknown"} (${auditVerify.reason})`}
+                  </strong>
+                </div>
                 {!auditVerify.valid && (
                   <div className="mono text-xs mt-1">
                     Expected: {auditVerify.expected_hash ?? auditVerify.expected_prev_hash}
@@ -317,9 +336,11 @@ function OpsProofConsole() {
                           {entry.entity}:{entry.entity_id}
                         </div>
                       </td>
-                      <td className="mono text-[11px] text-slate-600">
-                        <div>{entry.prev_hash.slice(0, 14)}…</div>
-                        <div>→ {entry.hash.slice(0, 14)}…</div>
+                      <td className="text-[11px] text-slate-600">
+                        <div className="flex flex-col gap-1">
+                          <span className="hash-pill">{entry.prev_hash.slice(0, 14)}…</span>
+                          <span className="hash-pill">→ {entry.hash.slice(0, 14)}…</span>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -623,7 +644,10 @@ function OpsProofConsole() {
       {/* Collapsible Dev / UAT AI Evals */}
       <details className="panel">
         <summary className="panel-header cursor-pointer">
-          <span className="panel-title">Dev / UAT AI Evals</span>
+          <span className="panel-title">
+            <FlaskConical className="h-4 w-4 text-slate-600" aria-hidden="true" />
+            Dev / UAT AI Evals
+          </span>
           <span className="status-pill status-pill--withdrawn mono">
             {service.llmEnabled === false ? "deterministic_off" : "LLM_ENABLED"}
           </span>
