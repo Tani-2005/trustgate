@@ -243,10 +243,12 @@ describe(
           assert.equal(hubJson.consents.find((c) => c.id === "C-5001")?.status, "withdrawn");
           assert.equal(hubJson.consents.find((c) => c.id === "C-5006")?.status, "active");
 
+          // bank-002 is not seeded in db/seed.sql -> fail-closed 403 unknown_tenant at auth gate
+          // (and RLS returns 0 rows / 404 inside getPrincipalConsentHub directly).
           const crossRes = await fetch(`${base}/v1/principals/100234/consents`, {
             headers: { "X-Tenant-Id": "bank-002" },
           });
-          assert.equal(crossRes.status, 404);
+          assert.equal(crossRes.status, 403);
 
           const audRes = await fetch(`${base}/v1/audit/verify`, {
             headers: { "X-Tenant-Id": "bank-001" },

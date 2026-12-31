@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { AckStagePill, ConsentStatusPill, ErasureStatusPill } from "@/components/status-pill";
@@ -6,12 +6,12 @@ import { fixturePrincipalConsents } from "@/lib/fixtures";
 
 describe("Status pills & accessible compliance rendering", () => {
   it("renders Active (flagged) cleanly without dropping active state label", () => {
-    render(<ConsentStatusPill status="active" notificationFlagged={true} />);
-    expect(screen.getByText("Active (flagged)")).toBeInTheDocument();
+    const view = render(<ConsentStatusPill status="active" notificationFlagged={true} />);
+    expect(view.getByText("Active (flagged)")).toBeInTheDocument();
   });
 
   it("renders all DPDP consent, erasure, and two-stage processor ack badges", () => {
-    render(
+    const view = render(
       <div>
         <ConsentStatusPill status="active" />
         <ConsentStatusPill status="pending" />
@@ -38,7 +38,7 @@ describe("Status pills & accessible compliance rendering", () => {
       "erased",
       "held_with_reason",
     ]) {
-      expect(screen.getByText(label)).toBeInTheDocument();
+      expect(view.getByText(label)).toBeInTheDocument();
     }
   });
 
