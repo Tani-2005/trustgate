@@ -1448,6 +1448,94 @@ export class PostgresTrustGateAdapter {
   }
 }
 
+export class PostgresRuntimeConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PostgresRuntimeConfigError";
+  }
+}
+
+export interface ValidateDbUrlOptions {
+  readonly env: "uat" | "production";
+  readonly allowInsecureDb?: boolean;
+}
+
+const VALID_SSL_MODES = new Set(["require", "verify-ca", "verify-full"]);
+
+/**
+ * Fail-fast validation of DATABASE_URL before server boot.
+ * In production, DATABASE_URL is mandatory (no silent fallback to in-memory)
+ * and TLS (`sslmode=require|verify-ca|verify-full`) is enforced unless
+ * `allowInsecureDb` is explicitly true.
+ */
+export function validateDatabaseUrl(
+  connectionString: string | undefined,
+  options: ValidateDbUrlOptions,
+): string | null {
+  const trimmed = connectionString?.trim() ?? "";
+  if (!trimmed) {
+    if (options.env === "production") {
+      throw new PostgresRuntimeConfigError(
+        "DATABASE_URL is required when TRUSTGATE_ENV=production; refusing to fall back to InMemoryTrustGateStore.",
+      );
+    }
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new PostgresRuntimeConfigError("DATABASE_URL is not a valid URL.");
+  }
+
+  if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
+    throw new PostgresRuntimeConfigError(
+      `DATABASE_URL must use postgres:// or postgresql:// scheme (got ${parsed.protocol}).`,
+    );
+  }
+
+  if (options.env === "production" && !options.allowInsecureDb) {
+    const sslMode = parsed.searchParams.get("sslmode")?.toLowerCase() ?? "";
+    if (!VALID_SSL_MODES.has(sslMode)) {
+      throw new PostgresRuntimeConfigError(
+        "DATABASE_URL must enforce TLS in production (sslmode=require, verify-ca, or verify-full).",
+      );
+    }
+  }
+
+  return trimmed;
+}
+
+/**
+ * Startup guard ensuring PostgreSQL connects as a non-superuser role without
+ * BYPASSRLS (otherwise PostgreSQL silently bypasses FORCE ROW LEVEL SECURITY).
+ */
+export async function validatePostgresRuntimeRole(
+  pool: PgPoolLike,
+): Promise<{ readonly role_name: string }> {
+  const res = await pool.query<{
+    role_name: string;
+    rolsuper: boolean;
+    rolbypassrls: boolean;
+  }>(
+    `SELECT current_user AS role_name, rolsuper, rolbypassrls
+     FROM pg_roles WHERE rolname = current_user`,
+  );
+  const row = res.rows[0];
+  if (!row) {
+    throw new PostgresRuntimeConfigError(
+      "Could not inspect current PostgreSQL role from pg_roles.",
+    );
+  }
+  if (row.rolsuper || row.rolbypassrls) {
+    throw new PostgresRuntimeConfigError(
+      `PostgreSQL role "${row.role_name}" has ${row.rolsuper ? "SUPERUSER" : "BYPASSRLS"} privilege; use least-privilege role trustgate_app to enforce FORCE ROW LEVEL SECURITY.`,
+    );
+  }
+  return { role_name: row.role_name };
+}
+
 /**
  * Helper to dynamically create a `pg.Pool` when `DATABASE_URL` is configured
  * (requires installing `pg` in deployment environments).
@@ -1456,10 +1544,46 @@ export async function createPgPoolFromEnv(
   connectionString = process.env["DATABASE_URL"],
 ): Promise<PgPoolLike> {
   if (!connectionString || !connectionString.trim()) {
-    throw new Error("DATABASE_URL is not configured.");
+    throw new PostgresRuntimeConfigError("DATABASE_URL is not configured.");
   }
   const pgModule = (await import("pg" as string)) as {
     Pool: new (config: { connectionString: string }) => PgPoolLike;
   };
   return new pgModule.Pool({ connectionString });
+}
+
+/**
+ * Validates DATABASE_URL, creates the pool, and verifies the connected role is
+ * non-superuser / non-BYPASSRLS before returning a ready adapter.
+ */
+export async function initializePostgresAdapter(options: {
+  readonly connectionString?: string | undefined;
+  readonly env: "uat" | "production";
+  readonly allowInsecureDb?: boolean;
+}): Promise<{
+  readonly pool: PgPoolLike;
+  readonly adapter: PostgresTrustGateAdapter;
+  readonly roleName: string;
+} | null> {
+  const validatedUrl = validateDatabaseUrl(options.connectionString, {
+    env: options.env,
+    ...(options.allowInsecureDb !== undefined
+      ? { allowInsecureDb: options.allowInsecureDb }
+      : {}),
+  });
+  if (!validatedUrl) {
+    return null;
+  }
+  const pool = await createPgPoolFromEnv(validatedUrl);
+  try {
+    const { role_name } = await validatePostgresRuntimeRole(pool);
+    return {
+      pool,
+      adapter: new PostgresTrustGateAdapter(pool),
+      roleName: role_name,
+    };
+  } catch (err) {
+    await pool.end?.().catch(() => undefined);
+    throw err;
+  }
 }

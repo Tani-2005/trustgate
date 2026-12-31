@@ -76,6 +76,9 @@ jobs:
       PGPASSWORD: trustgate_ci_password
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - name: Apply schema.sql and seed.sql
         run: |
           psql -h 127.0.0.1 -U postgres -d trustgate -v ON_ERROR_STOP=1 -f db/schema.sql
@@ -83,3 +86,11 @@ jobs:
       - name: Verify RLS, append-only triggers, renewal immutability, and epoch guard
         run: |
           psql -h 127.0.0.1 -U postgres -d trustgate -v ON_ERROR_STOP=1 -f db/verify-invariants.sql
+      - name: Prepare clean runtime DB and run PostgresTrustGateAdapter parity tests as trustgate_app
+        run: |
+          createdb -h 127.0.0.1 -U postgres trustgate_runtime
+          psql -h 127.0.0.1 -U postgres -d trustgate_runtime -v ON_ERROR_STOP=1 -f db/schema.sql
+          psql -h 127.0.0.1 -U postgres -d trustgate_runtime -v ON_ERROR_STOP=1 -f db/seed.sql
+          psql -h 127.0.0.1 -U postgres -d trustgate_runtime -v ON_ERROR_STOP=1 -c "ALTER ROLE trustgate_app WITH PASSWORD 'trustgate_app_pw'; GRANT USAGE ON SCHEMA public TO trustgate_app; GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO trustgate_app; REVOKE UPDATE, DELETE, TRUNCATE ON consent_event, audit_log FROM trustgate_app; GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO trustgate_app;"
+          npm install --no-save pg
+          DATABASE_URL="postgres://trustgate_app:trustgate_app_pw@127.0.0.1:5432/trustgate_runtime" node --test test/pg-runtime.test.ts

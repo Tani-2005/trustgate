@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { canonicalizeJson, type JsonObject } from "./audit.ts";
+import type { PostgresTrustGateAdapter } from "./pg-store.ts";
 import {
   createOtpChallenge,
   dispatchNotification,
@@ -38,6 +39,7 @@ import {
 
 export interface TrustGateApiOptions {
   readonly store?: InMemoryTrustGateStore;
+  readonly pgAdapter?: PostgresTrustGateAdapter;
   readonly env?: "uat" | "production";
   readonly llmEnabled?: boolean;
   readonly cmWebhookSecret?: string;
@@ -47,6 +49,8 @@ export interface TrustGateApiOptions {
 
 export interface TrustGateRuntime {
   readonly store: InMemoryTrustGateStore;
+  readonly pgAdapter: PostgresTrustGateAdapter | null;
+  readonly storageMode: "postgres" | "memory";
   readonly handler: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
   readonly env: "uat" | "production";
   readonly cmWebhookSecret: string;
@@ -1798,6 +1802,8 @@ export function createTrustGateRuntime(
 
   return {
     store,
+    pgAdapter: options.pgAdapter ?? null,
+    storageMode: options.pgAdapter ? "postgres" : "memory",
     handler,
     env,
     cmWebhookSecret,
