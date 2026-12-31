@@ -125,6 +125,15 @@ const SERVICE_CATALOG: ServiceOption[] = [
   },
 ];
 
+const DEMO_CUSTOMERS = [
+  { cif: "100234", name: "Amardeep", initials: "AR", tag: "EN · Flagged" },
+  { cif: "100235", name: "Priya K.", initials: "PK", tag: "KN · AEPS" },
+  { cif: "100236", name: "Rohan D.", initials: "RD", tag: "HI · Hold" },
+  { cif: "100237", name: "Aarav N.", initials: "AN", tag: "Minor" },
+] as const;
+
+type LedgerFilter = "all" | "active" | "flagged" | "pending" | "expired" | "withdrawn";
+
 function CustomerConsentHub() {
   const search = Route.useSearch();
   const fixtureMode = isFixtureMode(search);
@@ -132,6 +141,7 @@ function CustomerConsentHub() {
 
   const [cifInput, setCifInput] = useState("100234");
   const [activeCif, setActiveCif] = useState("100234");
+  const [ledgerFilter, setLedgerFilter] = useState<LedgerFilter>("all");
   const [hub, setHub] = useState<PrincipalConsentsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -456,23 +466,57 @@ function CustomerConsentHub() {
         {liveAnnouncement}
       </div>
 
-      {/* Lookup Bar */}
+      {/* Quick-Switch Demo Personas & Lookup */}
       <section className="panel" aria-label="Customer lookup">
-        <div className="panel-body flex flex-wrap items-end justify-between gap-4">
+        <div className="panel-body flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-2">
+            <span className="field-label">Quick Switch Customer</span>
+            <div className="customer-switcher">
+              {DEMO_CUSTOMERS.map((cust) => (
+                <button
+                  key={cust.cif}
+                  type="button"
+                  disabled={fixtureMode && cust.cif !== "100234"}
+                  className={
+                    activeCif === cust.cif
+                      ? "customer-chip customer-chip--active"
+                      : "customer-chip"
+                  }
+                  onClick={() => {
+                    setCifInput(cust.cif);
+                    setActiveCif(cust.cif);
+                    setLedgerFilter("all");
+                  }}
+                >
+                  <span className="customer-chip-avatar" aria-hidden="true">
+                    {cust.initials}
+                  </span>
+                  <span className="text-left leading-tight">
+                    <span className="block font-semibold text-slate-900">{cust.name}</span>
+                    <span className="mono block text-[10px] text-slate-500">
+                      {cust.cif} · {cust.tag}
+                    </span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+
           <form
             className="flex flex-wrap items-end gap-2"
             onSubmit={(e) => {
               e.preventDefault();
               setActiveCif(cifInput.trim() || "100234");
+              setLedgerFilter("all");
             }}
           >
             <div>
               <label htmlFor={cifInputId} className="field-label">
-                Customer CIF / ID
+                Lookup CIF / ID
               </label>
               <input
                 id={cifInputId}
-                className="field-input mono w-44"
+                className="field-input mono w-36"
                 value={cifInput}
                 onChange={(e) => setCifInput(e.target.value)}
                 placeholder="100234"
@@ -483,47 +527,106 @@ function CustomerConsentHub() {
               Lookup
             </button>
           </form>
-
-          {hub && (
-            <div className="flex flex-wrap items-center gap-2.5 text-sm">
-              <span className="mono font-bold text-slate-900">
-                CIF {hub.principal.cbs_customer_id}
-              </span>
-              <span className="text-slate-300">·</span>
-              <span className="mono text-slate-700">{hub.principal.masked_mobile}</span>
-              <span className="text-slate-300">·</span>
-              <span className="text-xs font-medium text-slate-600">
-                Lang: {hub.principal.language.toUpperCase()}
-              </span>
-              <span className="status-pill status-pill--active">
-                KYC {hub.principal.kyc_status}
-              </span>
-              <span className="hash-pill">epoch={hub.principal.cache_epoch}</span>
-            </div>
-          )}
-
-          <div className="flex gap-2">
-            <button
-              type="button"
-              className="btn btn--secondary"
-              disabled={!hub || fixtureMode}
-              onClick={() => setAiOpen(true)}
-            >
-              <Sparkles className="h-3.5 w-3.5 text-teal-700" aria-hidden="true" />
-              AI Assist
-            </button>
-            <button
-              type="button"
-              className="btn btn--teal"
-              disabled={!hub || fixtureMode}
-              onClick={() => openInitiateModal()}
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              Initiate Consent
-            </button>
-          </div>
         </div>
       </section>
+
+      {/* Hero Customer Summary Card */}
+      {hub && (() => {
+        const persona = DEMO_CUSTOMERS.find((c) => c.cif === hub.principal.cbs_customer_id);
+        const total = Math.max(
+          1,
+          hub.principal.counts.active +
+            hub.principal.counts.pending +
+            hub.principal.counts.expired +
+            hub.principal.counts.withdrawn,
+        );
+        return (
+          <section className="hero-card" aria-label="Selected customer summary">
+            <div className="hero-inner">
+              <div className="flex items-center gap-3.5">
+                <div className="hero-avatar" aria-hidden="true">
+                  {persona?.initials ?? hub.principal.cbs_customer_id.slice(-2)}
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-lg font-bold tracking-tight text-white">
+                      {persona?.name ?? `Customer ${hub.principal.cbs_customer_id}`}
+                    </h2>
+                    <span className="hero-meta-pill mono">
+                      CIF {hub.principal.cbs_customer_id}
+                    </span>
+                    {hub.principal.is_minor && (
+                      <span className="hero-meta-pill" style={{ borderColor: "#fcd34d", color: "#fde68a" }}>
+                        Minor · Guardian Required
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                    <span className="hero-meta-pill mono">{hub.principal.masked_mobile}</span>
+                    <span className="hero-meta-pill">
+                      Language: {hub.principal.language.toUpperCase()}
+                    </span>
+                    <span className="hero-meta-pill">
+                      KYC: {hub.principal.kyc_status}
+                    </span>
+                    <span className="hero-meta-pill mono">
+                      cache_epoch={hub.principal.cache_epoch}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className="btn hero-btn-ghost"
+                  disabled={!hub || fixtureMode}
+                  onClick={() => setAiOpen(true)}
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-teal-300" aria-hidden="true" />
+                  AI Assist
+                </button>
+                <button
+                  type="button"
+                  className="btn hero-btn-primary"
+                  disabled={!hub || fixtureMode}
+                  onClick={() => openInitiateModal()}
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  Initiate Consent
+                </button>
+              </div>
+            </div>
+
+            <div className="consent-bar" aria-label="Consent status composition bar">
+              <div
+                style={{
+                  width: `${(hub.principal.counts.active / total) * 100}%`,
+                  background: "#34d399",
+                }}
+              />
+              <div
+                style={{
+                  width: `${(hub.principal.counts.pending / total) * 100}%`,
+                  background: "#60a5fa",
+                }}
+              />
+              <div
+                style={{
+                  width: `${(hub.principal.counts.expired / total) * 100}%`,
+                  background: "#94a3b8",
+                }}
+              />
+              <div
+                style={{
+                  width: `${(hub.principal.counts.withdrawn / total) * 100}%`,
+                  background: "#475569",
+                }}
+              />
+            </div>
+          </section>
+        );
+      })()}
 
       {hub && (
         <section className="kpi-grid" aria-label="Consent status summary">
@@ -614,7 +717,32 @@ function CustomerConsentHub() {
       {/* Consent Ledger Table */}
       <section className="panel" aria-label="Consent ledger">
         <div className="panel-header">
-          <h2 className="panel-title">Consent Ledger</h2>
+          <div className="flex flex-wrap items-center gap-3">
+            <h2 className="panel-title">Consent Ledger</h2>
+            <div className="flex flex-wrap gap-1" role="group" aria-label="Filter consents by status">
+              {(
+                [
+                  ["all", "All"],
+                  ["active", "Active"],
+                  ["flagged", "Flagged"],
+                  ["pending", "Pending"],
+                  ["expired", "Expired"],
+                  ["withdrawn", "Withdrawn"],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={
+                    ledgerFilter === key ? "filter-pill filter-pill--active" : "filter-pill"
+                  }
+                  onClick={() => setLedgerFilter(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
           <button
             type="button"
             className="btn btn--secondary btn--sm"
@@ -645,7 +773,13 @@ function CustomerConsentHub() {
                   </td>
                 </tr>
               )}
-              {hub?.consents.map((consent) => (
+              {hub?.consents
+                .filter((c) => {
+                  if (ledgerFilter === "all") return true;
+                  if (ledgerFilter === "flagged") return c.status === "active" && c.notification_flagged;
+                  return c.status === ledgerFilter;
+                })
+                .map((consent) => (
                 <tr
                   key={consent.id}
                   className={

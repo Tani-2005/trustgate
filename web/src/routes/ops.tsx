@@ -247,6 +247,30 @@ function OpsProofConsole() {
         </div>
       )}
 
+      {/* Executive Ops KPI Strip */}
+      <section className="kpi-grid" aria-label="Operations summary">
+        <div className={`kpi-card ${auditVerify?.valid === false ? "" : "kpi-card--active"}`}
+          style={auditVerify?.valid === false ? { borderTopColor: "#dc2626" } : undefined}
+        >
+          <span className="kpi-label">Audit Hash Chain</span>
+          <span className="kpi-value text-lg">
+            {auditVerify ? (auditVerify.valid ? "VERIFIED" : "BROKEN") : "—"}
+          </span>
+        </div>
+        <div className="kpi-card kpi-card--pending">
+          <span className="kpi-label">Erasure / Hold Tasks</span>
+          <span className="kpi-value">{erasureTasks.length}</span>
+        </div>
+        <div className="kpi-card kpi-card--expired">
+          <span className="kpi-label">Rights Requests (90d)</span>
+          <span className="kpi-value">{rightsRequests.length}</span>
+        </div>
+        <div className="kpi-card kpi-card--withdrawn" style={{ borderTopColor: "#d97706" }}>
+          <span className="kpi-label">Breach Cases (72h)</span>
+          <span className="kpi-value">{breaches.length}</span>
+        </div>
+      </section>
+
       <Tabs defaultValue="audit" className="space-y-4">
         <TabsList aria-label="Ops and Proof sections">
           <TabsTrigger value="audit">Tab A — Audit Chain</TabsTrigger>
@@ -594,6 +618,35 @@ function OpsProofConsole() {
                         {b.extension_until && (
                           <div>Ext: {formatDateTime(b.extension_until)}</div>
                         )}
+                        {(() => {
+                          const elapsedHrs = Math.max(
+                            0,
+                            (Date.now() - new Date(b.aware_at).getTime()) / (60 * 60 * 1000),
+                          );
+                          const pct = Math.min(100, Math.round((elapsedHrs / 72) * 100));
+                          const color =
+                            elapsedHrs >= 60
+                              ? "#dc2626"
+                              : elapsedHrs >= 48
+                                ? "#d97706"
+                                : elapsedHrs >= 24
+                                  ? "#f59e0b"
+                                  : "#0f766e";
+                          return (
+                            <div className="mt-1.5">
+                              <div className="flex justify-between text-[10px] text-slate-500">
+                                <span>{elapsedHrs.toFixed(0)}h elapsed</span>
+                                <span>72h SLA</span>
+                              </div>
+                              <div className="sla-track">
+                                <div
+                                  className="sla-fill"
+                                  style={{ width: `${pct}%`, background: color }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td>
                         <div className="flex flex-wrap gap-1">
@@ -653,24 +706,33 @@ function OpsProofConsole() {
           </span>
         </summary>
         <div className="panel-body space-y-3">
-          <div className="flex flex-wrap gap-2">
+          <div className="check-grid">
             {(
               [
-                ["wrong_date", "Wrong date"],
-                ["missing_withdrawal", "Missing withdrawal"],
-                ["leaked_str", "Leaked STR"],
-                ["prompt_injection", "Prompt-injection trap"],
-                ["deterministic_off", "deterministic_off"],
+                ["wrong_date", "Wrong date", "EXPECT REJECT"],
+                ["missing_withdrawal", "Missing withdrawal", "EXPECT REJECT"],
+                ["leaked_str", "Leaked STR", "EXPECT REJECT"],
+                ["prompt_injection", "Prompt-injection trap", "EXPECT REJECT"],
+                ["deterministic_off", "deterministic_off", "EXPECT PASS"],
               ] as const
-            ).map(([scenario, label]) => (
+            ).map(([scenario, label, expected]) => (
               <button
                 key={scenario}
                 type="button"
-                className="btn btn--secondary btn--sm"
+                className="eval-card"
                 disabled={fixtureMode}
                 onClick={() => void runEval(scenario)}
               >
-                {label}
+                <span className="font-semibold text-xs text-slate-900">{label}</span>
+                <span
+                  className={`status-pill mono text-[10px] ${
+                    expected === "EXPECT PASS"
+                      ? "status-pill--active"
+                      : "status-pill--failed"
+                  }`}
+                >
+                  {expected}
+                </span>
               </button>
             ))}
           </div>

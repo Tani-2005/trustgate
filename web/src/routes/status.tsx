@@ -44,6 +44,9 @@ function StatusCheckConsole() {
     purpose: string;
     envelope: ConsentCheckEnvelope;
   } | null>(null);
+  const [checkHistory, setCheckHistory] = useState<
+    Array<{ purpose: string; httpStatus: number; allowed: boolean; basis: string; at: string }>
+  >([]);
   const [checkError, setCheckError] = useState<string | null>(null);
   const [checkingPurpose, setCheckingPurpose] = useState<string | null>(null);
   const [toggleBusy, setToggleBusy] = useState(false);
@@ -76,6 +79,16 @@ function StatusCheckConsole() {
     try {
       const envelope = await api.checkConsent(checkPrincipal.trim() || "100234", purpose);
       setCheckResult({ purpose, envelope });
+      setCheckHistory((prev) => [
+        {
+          purpose,
+          httpStatus: envelope.httpStatus,
+          allowed: envelope.data.allowed,
+          basis: envelope.data.basis,
+          at: envelope.data.checked_at,
+        },
+        ...prev.slice(0, 5),
+      ]);
       setAnnouncement(
         `Check ${purpose}: allowed ${String(envelope.data.allowed)}, basis ${envelope.data.basis}.`,
       );
@@ -126,6 +139,34 @@ function StatusCheckConsole() {
       <div aria-live="polite" className="sr-only">
         {announcement}
       </div>
+
+      {/* Lifecycle Reference Strip */}
+      <section className="lifecycle-strip" aria-label="DPDP consent lifecycle states">
+        <div className="lifecycle-card">
+          <span className="status-pill status-pill--active">Active</span>
+          <p className="mt-1.5 text-xs text-slate-600">OTP / WA / checker verified</p>
+        </div>
+        <div className="lifecycle-card">
+          <span className="status-pill status-pill--flagged">Active (flagged)</span>
+          <p className="mt-1.5 text-xs text-slate-600">SMS down; retry queued</p>
+        </div>
+        <div className="lifecycle-card">
+          <span className="status-pill status-pill--pending">Pending</span>
+          <p className="mt-1.5 text-xs text-slate-600">Awaiting OTP or checker</p>
+        </div>
+        <div className="lifecycle-card">
+          <span className="status-pill status-pill--expired">Expired</span>
+          <p className="mt-1.5 text-xs text-slate-600">Immutable; renew creates new ID</p>
+        </div>
+        <div className="lifecycle-card">
+          <span className="status-pill status-pill--withdrawn">Withdrawn</span>
+          <p className="mt-1.5 text-xs text-slate-600">Epoch bumped + erasure queued</p>
+        </div>
+        <div className="lifecycle-card">
+          <span className="status-pill status-pill--failed">Failed</span>
+          <p className="mt-1.5 text-xs text-slate-600">3x wrong OTP or 24h timeout</p>
+        </div>
+      </section>
 
       {/* Outcome Card */}
       <section className="panel" aria-label="Lifecycle outcome">
@@ -261,6 +302,24 @@ function StatusCheckConsole() {
                   {JSON.stringify(checkResult.envelope.data, null, 2)}
                 </pre>
               </details>
+            </div>
+          )}
+
+          {checkHistory.length > 0 && (
+            <div className="pt-2 border-t border-slate-100">
+              <div className="field-label">Recent Check Decisions (this session)</div>
+              <div className="flex flex-wrap gap-2">
+                {checkHistory.map((item, idx) => (
+                  <span
+                    key={`${item.purpose}-${item.at}-${idx}`}
+                    className={`status-pill mono ${
+                      item.allowed ? "status-pill--active" : "status-pill--failed"
+                    }`}
+                  >
+                    {item.purpose}: {item.allowed ? "ALLOW" : "BLOCK"} ({item.httpStatus})
+                  </span>
+                ))}
+              </div>
             </div>
           )}
         </div>
