@@ -1,0 +1,1240 @@
+openapi: 3.1.0
+info:
+  title: TrustGate DPDP Consent Management API
+  version: 1.0.0
+  description: |
+    AI-Assisted DPDP Consent Management Platform API contract.
+    Regulatory baseline: Digital Personal Data Protection (DPDP) Act, 2023 & DPDP Rules, 2025.
+    Core Architectural Law: AI drafts and explains; deterministic code decides and enforces.
+    All mutations (POST / PATCH) require an Idempotency-Key header.
+servers:
+  - url: https://api.trustgate.local
+    description: TrustGate API Gateway (Replit / UAT / CBS Adapter)
+security:
+  - BearerAuth: []
+    TenantHeader: []
+tags:
+  - name: Health
+  - name: Notices
+  - name: Principals
+  - name: Consents
+  - name: ConsentManager
+  - name: RightsAndErasure
+  - name: Breaches
+  - name: Audit
+  - name: AI
+  - name: AdminUAT
+paths:
+  /v1/health:
+    get:
+      tags: [Health]
+      summary: Service and LLM mode health status
+      security: []
+      responses:
+        "200":
+          description: Service status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, consent_service_enabled, llm_enabled, timestamp]
+                properties:
+                  status:
+                    type: string
+                    enum: [ok, degraded]
+                  consent_service_enabled:
+                    type: boolean
+                  llm_enabled:
+                    type: boolean
+                  timestamp:
+                    type: string
+                    format: date-time
+
+  /v1/notices/current:
+    get:
+      tags: [Notices]
+      summary: Fetch active versioned notice and content_hash
+      parameters:
+        - name: purpose
+          in: query
+          required: true
+          schema:
+            type: string
+          example: CREDIT_BUREAU_ENQUIRY
+        - name: lang
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/Language"
+      responses:
+        "200":
+          description: Active notice
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Notice"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/principals/{id}/consents:
+    get:
+      tags: [Principals]
+      summary: Full Screen 1 Customer Consent Hub payload (consents + notice-only strip)
+      parameters:
+        - $ref: "#/components/parameters/PrincipalIdPath"
+      responses:
+        "200":
+          description: Customer consent dashboard payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PrincipalConsentHub"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/consents:
+    post:
+      tags: [Consents]
+      summary: Record new consent (always creates a new ID on renewal; emits consent.granted)
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateConsentRequest"
+      responses:
+        "201":
+          description: Consent recorded (active for verified OTP/WA, pending for print handover)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConsentOutcome"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+
+  /v1/consents/{id}/otp/verify:
+    post:
+      tags: [Consents]
+      summary: Verify 6-digit OTP challenge (5-min expiry, max 3 attempts)
+      parameters:
+        - $ref: "#/components/parameters/ConsentOrChallengeIdPath"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [otp_code]
+              properties:
+                otp_code:
+                  type: string
+                  pattern: "^[0-9]{6}$"
+                simulate_sms_failure:
+                  type: boolean
+                  description: UAT-only flag demonstrating Active (flagged) decoupled delivery
+      responses:
+        "200":
+          description: Verification outcome (Active, Active (flagged), Failed, or Expired)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConsentOutcome"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/consents/check:
+    get:
+      tags: [Consents]
+      summary: Hot-path enforcement gate (<50ms, cache-epoch coherent, fail-closed)
+      description: |
+        Returns allowed=false whenever consent is missing, withdrawn, expired, pending,
+        or when the consent service/cache is unavailable (fail-closed).
+        Statutory obligations (legal_obligation) remain verifiable through the
+        deterministic rule registry with consent_id=null.
+      parameters:
+        - name: principal
+          in: query
+          required: true
+          schema:
+            type: string
+          example: "100234"
+        - name: purpose
+          in: query
+          required: true
+          schema:
+            type: string
+          example: CREDIT_BUREAU_ENQUIRY
+      responses:
+        "200":
+          description: Deterministic enforcement decision
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConsentCheckResponse"
+              examples:
+                allowedConsent:
+                  value:
+                    allowed: true
+                    basis: consent
+                    consent_id: C-5006
+                    notice_version: v1.4-en
+                    checked_at: "2026-12-31T04:48:00Z"
+                legalObligation:
+                  value:
+                    allowed: true
+                    basis: legal_obligation
+                    consent_id: null
+                    notice_version: null
+                    checked_at: "2026-12-31T04:48:00Z"
+                blocked:
+                  value:
+                    allowed: false
+                    basis: consent
+                    consent_id: null
+                    notice_version: null
+                    reason: consent_withdrawn
+                    checked_at: "2026-12-31T04:48:00Z"
+        "503":
+          description: Fail-closed outage response (always allowed=false)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConsentCheckResponse"
+
+  /v1/consents/{id}/withdraw:
+    post:
+      tags: [Consents]
+      summary: Withdraw consent, synchronously bump cache_epoch, and emit erasure/stop events
+      parameters:
+        - $ref: "#/components/parameters/ConsentIdPath"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason:
+                  type: string
+                actor:
+                  type: string
+      responses:
+        "200":
+          description: Consent withdrawn with plain-language stopped vs. continuing summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WithdrawConsentResponse"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /v1/consents/{id}/approve:
+    post:
+      tags: [Consents]
+      summary: Officer/checker approves a pending print handover or guardian consent form
+      parameters:
+        - $ref: "#/components/parameters/ConsentIdPath"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [checker_id]
+              properties:
+                checker_id:
+                  type: string
+                remarks:
+                  type: string
+      responses:
+        "200":
+          description: Approved consent now Active
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConsentOutcome"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /v1/consent-manager/artefacts:
+    post:
+      tags: [ConsentManager]
+      summary: Inbound Consent Manager webhook (HMAC + timestamp + replay check)
+      security:
+        - CmHmacAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - name: X-CM-Timestamp
+          in: header
+          required: true
+          schema:
+            type: string
+            format: date-time
+        - name: X-CM-Nonce
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConsentManagerArtefactRequest"
+      responses:
+        "202":
+          description: Artefact accepted and processed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConsentOutcome"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: Replay or duplicate artefact rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/erasure-tasks:
+    get:
+      tags: [RightsAndErasure]
+      summary: List erasure and legal-hold queue with two-stage processor acks
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [pending, done, held]
+      responses:
+        "200":
+          description: Erasure task list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ErasureTask"
+
+  /v1/erasure-tasks/{id}:
+    patch:
+      tags: [RightsAndErasure]
+      summary: Mark erasure task erased or held with statutory legal-hold reference
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [done, held]
+                held_by_rule_id:
+                  type: string
+                hold_reason:
+                  type: string
+                processor_acks:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/ProcessorAck"
+      responses:
+        "200":
+          description: Updated erasure task
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErasureTask"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/rights-requests:
+    get:
+      tags: [RightsAndErasure]
+      summary: List 90-day DPDP rights and grievance requests
+      responses:
+        "200":
+          description: Rights requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/RightsRequest"
+    post:
+      tags: [RightsAndErasure]
+      summary: Create a 90-day rights or grievance request
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRightsRequest"
+      responses:
+        "201":
+          description: Rights request created with due_at = received_at + 90d
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RightsRequest"
+    patch:
+      tags: [RightsAndErasure]
+      summary: Update status/resolution of a rights request
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateRightsRequest"
+      responses:
+        "200":
+          description: Updated rights request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RightsRequest"
+
+  /v1/breaches:
+    get:
+      tags: [Breaches]
+      summary: List breach cases and 72-hour SLA countdowns
+      responses:
+        "200":
+          description: Breach cases
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BreachCase"
+    post:
+      tags: [Breaches]
+      summary: Open breach case and start 72-hour detailed Board report SLA clock
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBreachRequest"
+      responses:
+        "201":
+          description: Breach case opened
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BreachCase"
+
+  /v1/breaches/{id}:
+    patch:
+      tags: [Breaches]
+      summary: Update breach intimations, Board report submission, or extension_until
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateBreachRequest"
+      responses:
+        "200":
+          description: Updated breach case
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BreachCase"
+
+  /v1/audit:
+    get:
+      tags: [Audit]
+      summary: Retrieve append-only audit log rows for current tenant
+      responses:
+        "200":
+          description: Ordered audit log entries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AuditLogEntry"
+
+  /v1/audit/verify:
+    get:
+      tags: [Audit]
+      summary: Verify canonical SHA-256 hash chain integrity end-to-end
+      responses:
+        "200":
+          description: Verification result (valid=false identifies the exact broken link)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuditVerifyResult"
+
+  /v1/audit/tamper:
+    post:
+      tags: [AdminUAT]
+      summary: UAT-only simulator to tamper an isolated demo audit row
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [audit_id, field, new_value]
+              properties:
+                audit_id:
+                  type: string
+                field:
+                  type: string
+                new_value:
+                  type: string
+      responses:
+        "200":
+          description: Tamper simulation applied in UAT sandbox
+        "403":
+          description: Disabled outside UAT
+
+  /v1/ai/assist:
+    post:
+      tags: [AI]
+      summary: Plain-language consent summary and Purpose Advisor (PII masked pre-LLM)
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [principal_id, query]
+              properties:
+                principal_id:
+                  type: string
+                query:
+                  type: string
+                llm_enabled_override:
+                  type: boolean
+      responses:
+        "200":
+          description: Validated AI/deterministic assistant output with PII-masking counters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PurposeAdvisorResult"
+
+  /v1/ai/evals:
+    post:
+      tags: [AI]
+      summary: Run deterministic validator rejection and LLM_ENABLED=false evaluation tests
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scenario]
+              properties:
+                scenario:
+                  type: string
+                  enum:
+                    - wrong_date
+                    - missing_withdrawal
+                    - leaked_str
+                    - prompt_injection
+                    - deterministic_off
+      responses:
+        "200":
+          description: Validator evaluation result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValidatorResult"
+
+  /v1/admin/service-toggle:
+    post:
+      tags: [AdminUAT]
+      summary: UAT-only Stop/Start Consent Service toggle to prove fail-closed blocking
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled:
+                  type: boolean
+      responses:
+        "200":
+          description: Updated service toggle state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [consent_service_enabled]
+                properties:
+                  consent_service_enabled:
+                    type: boolean
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    TenantHeader:
+      type: apiKey
+      in: header
+      name: X-Tenant-Id
+    CmHmacAuth:
+      type: apiKey
+      in: header
+      name: X-CM-Signature
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Unique client-generated key ensuring idempotent mutation handling.
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 128
+    PrincipalIdPath:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+      example: "100234"
+    ConsentIdPath:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+      example: C-5001
+    ConsentOrChallengeIdPath:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+
+  responses:
+    BadRequest:
+      description: Invalid request payload or missing Idempotency-Key
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unauthorized:
+      description: Missing/invalid credentials or HMAC signature
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFound:
+      description: Resource not found in tenant scope
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Conflict:
+      description: State transition or active-consent uniqueness conflict
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    UnprocessableEntity:
+      description: Policy or deterministic validator gate rejection
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    Language:
+      type: string
+      enum: [en, kn, hi]
+      default: en
+
+    ConsentStatus:
+      type: string
+      enum: [active, pending, withdrawn, expired, failed]
+
+    ConsentChannel:
+      type: string
+      enum: [otp, whatsapp, print_handover, print_guardian_otp, consent_manager]
+
+    LegalBasis:
+      type: string
+      enum: [consent, legal_obligation]
+
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        details:
+          type: object
+          additionalProperties: true
+
+    Notice:
+      type: object
+      required: [id, purpose_code, version, language, content, content_hash, effective_from]
+      properties:
+        id:
+          type: string
+        purpose_code:
+          type: string
+        version:
+          type: string
+        language:
+          $ref: "#/components/schemas/Language"
+        content:
+          type: string
+        content_hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        effective_from:
+          type: string
+          format: date-time
+
+    PrincipalSummary:
+      type: object
+      required: [id, cbs_customer_id, masked_mobile, language, kyc_status, is_minor, cache_epoch, counts]
+      properties:
+        id:
+          type: string
+        cbs_customer_id:
+          type: string
+        masked_mobile:
+          type: string
+          example: "******7019"
+        language:
+          $ref: "#/components/schemas/Language"
+        kyc_status:
+          type: string
+          enum: [verified, pending, expired, restricted]
+        is_minor:
+          type: boolean
+        cache_epoch:
+          type: integer
+          minimum: 1
+        counts:
+          type: object
+          required: [active, pending, expired, withdrawn]
+          properties:
+            active:
+              type: integer
+            pending:
+              type: integer
+            expired:
+              type: integer
+            withdrawn:
+              type: integer
+
+    ConsentRecord:
+      type: object
+      required:
+        - id
+        - purpose_code
+        - purpose_title
+        - status
+        - channel
+        - source
+        - notice_version
+        - notification_flagged
+      properties:
+        id:
+          type: string
+        purpose_code:
+          type: string
+        purpose_title:
+          type: string
+        status:
+          $ref: "#/components/schemas/ConsentStatus"
+        channel:
+          $ref: "#/components/schemas/ConsentChannel"
+        source:
+          type: string
+          enum: [direct, consent_manager]
+        cm_artefact_ref:
+          type: ["string", "null"]
+        supersedes_consent_id:
+          type: ["string", "null"]
+        notice_version:
+          type: string
+        granted_at:
+          type: ["string", "null"]
+          format: date-time
+        withdrawn_at:
+          type: ["string", "null"]
+          format: date-time
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+        notification_flagged:
+          type: boolean
+
+    NoticeOnlyItem:
+      type: object
+      required: [purpose_code, title, law_ref, description]
+      properties:
+        purpose_code:
+          type: string
+        title:
+          type: string
+        law_ref:
+          type: string
+        description:
+          type: string
+
+    PrincipalConsentHub:
+      type: object
+      required: [principal, consents, notice_only_items]
+      properties:
+        principal:
+          $ref: "#/components/schemas/PrincipalSummary"
+        consents:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConsentRecord"
+        notice_only_items:
+          type: array
+          items:
+            $ref: "#/components/schemas/NoticeOnlyItem"
+
+    CreateConsentRequest:
+      type: object
+      required: [principal_id, purpose_code, notice_id, channel, explicit_consent_checked]
+      properties:
+        principal_id:
+          type: string
+        purpose_code:
+          type: string
+        notice_id:
+          type: string
+        channel:
+          $ref: "#/components/schemas/ConsentChannel"
+        explicit_consent_checked:
+          type: boolean
+          const: true
+        supersedes_consent_id:
+          type: ["string", "null"]
+        proof_ref:
+          type: ["string", "null"]
+        guardian_id:
+          type: ["string", "null"]
+
+    ConsentOutcome:
+      type: object
+      required: [consent, outcome_label, notification_status]
+      properties:
+        consent:
+          $ref: "#/components/schemas/ConsentRecord"
+        outcome_label:
+          type: string
+          example: Active (flagged)
+        receipt_text:
+          type: ["string", "null"]
+        notification_status:
+          type: string
+          enum: [queued, sent, failed, retrying, not_applicable]
+        challenge_id:
+          type: ["string", "null"]
+
+    ConsentCheckResponse:
+      type: object
+      required: [allowed, basis, consent_id, notice_version, checked_at]
+      properties:
+        allowed:
+          type: boolean
+        basis:
+          $ref: "#/components/schemas/LegalBasis"
+        consent_id:
+          type: ["string", "null"]
+        notice_version:
+          type: ["string", "null"]
+        reason:
+          type: ["string", "null"]
+        checked_at:
+          type: string
+          format: date-time
+
+    WithdrawConsentResponse:
+      type: object
+      required: [consent, new_cache_epoch, stopped_summary, continuing_summary, erasure_task_id]
+      properties:
+        consent:
+          $ref: "#/components/schemas/ConsentRecord"
+        new_cache_epoch:
+          type: integer
+        stopped_summary:
+          type: string
+        continuing_summary:
+          type: string
+        erasure_task_id:
+          type: string
+
+    ConsentManagerArtefactRequest:
+      type: object
+      required: [artefact_id, principal_id, purpose_code, action, notice_version, issued_at]
+      properties:
+        artefact_id:
+          type: string
+        principal_id:
+          type: string
+        purpose_code:
+          type: string
+        action:
+          type: string
+          enum: [grant, withdraw]
+        notice_version:
+          type: string
+        issued_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+
+    ProcessorAck:
+      type: object
+      required: [processor_name, stage, updated_at]
+      properties:
+        processor_name:
+          type: string
+        stage:
+          type: string
+          enum: [ack_received, erased, held_with_reason]
+        reason:
+          type: ["string", "null"]
+        updated_at:
+          type: string
+          format: date-time
+
+    ErasureTask:
+      type: object
+      required: [id, principal_id, consent_id, status, processor_acks, created_at]
+      properties:
+        id:
+          type: string
+        principal_id:
+          type: string
+        consent_id:
+          type: string
+        status:
+          type: string
+          enum: [pending, done, held]
+        held_by_rule_id:
+          type: ["string", "null"]
+        hold_reason:
+          type: ["string", "null"]
+        processor_acks:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProcessorAck"
+        created_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: ["string", "null"]
+          format: date-time
+
+    RightsRequest:
+      type: object
+      required: [id, principal_id, type, status, summary, received_at, due_at]
+      properties:
+        id:
+          type: string
+        principal_id:
+          type: string
+        type:
+          type: string
+          enum: [access, correction, erasure, nomination, grievance]
+        status:
+          type: string
+          enum: [open, in_progress, resolved, rejected]
+        summary:
+          type: string
+        received_at:
+          type: string
+          format: date-time
+        due_at:
+          type: string
+          format: date-time
+        closed_at:
+          type: ["string", "null"]
+          format: date-time
+        resolution_note:
+          type: ["string", "null"]
+
+    CreateRightsRequest:
+      type: object
+      required: [principal_id, type, summary]
+      properties:
+        principal_id:
+          type: string
+        type:
+          type: string
+          enum: [access, correction, erasure, nomination, grievance]
+        summary:
+          type: string
+
+    UpdateRightsRequest:
+      type: object
+      required: [id, status]
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+          enum: [open, in_progress, resolved, rejected]
+        resolution_note:
+          type: string
+
+    BreachCase:
+      type: object
+      required: [id, title, severity, aware_at, affected_count, board_report_due_at, status]
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        severity:
+          type: string
+          enum: [low, medium, high, critical]
+        aware_at:
+          type: string
+          format: date-time
+        affected_count:
+          type: integer
+          minimum: 0
+        board_initial_sent_at:
+          type: ["string", "null"]
+          format: date-time
+        individuals_intimated_at:
+          type: ["string", "null"]
+          format: date-time
+        board_report_due_at:
+          type: string
+          format: date-time
+        board_report_sent_at:
+          type: ["string", "null"]
+          format: date-time
+        extension_until:
+          type: ["string", "null"]
+          format: date-time
+        status:
+          type: string
+          enum: [open, contained, reported, closed]
+
+    CreateBreachRequest:
+      type: object
+      required: [title, severity, aware_at, affected_count]
+      properties:
+        title:
+          type: string
+        severity:
+          type: string
+          enum: [low, medium, high, critical]
+        aware_at:
+          type: string
+          format: date-time
+        affected_count:
+          type: integer
+          minimum: 0
+        summary:
+          type: string
+
+    UpdateBreachRequest:
+      type: object
+      properties:
+        board_initial_sent_at:
+          type: string
+          format: date-time
+        individuals_intimated_at:
+          type: string
+          format: date-time
+        board_report_sent_at:
+          type: string
+          format: date-time
+        extension_until:
+          type: string
+          format: date-time
+        status:
+          type: string
+          enum: [open, contained, reported, closed]
+
+    AuditLogEntry:
+      type: object
+      required: [seq, id, tenant_id, ts, actor, action, entity, entity_id, metadata_json, prev_hash, hash]
+      properties:
+        seq:
+          type: integer
+        id:
+          type: string
+        tenant_id:
+          type: string
+        ts:
+          type: string
+          format: date-time
+        actor:
+          type: string
+        action:
+          type: string
+        entity:
+          type: string
+        entity_id:
+          type: string
+        metadata_json:
+          type: object
+          additionalProperties: true
+        prev_hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+
+    AuditVerifyResult:
+      type: object
+      required: [valid, checked_count, broken_at_index, broken_id, reason]
+      properties:
+        valid:
+          type: boolean
+        checked_count:
+          type: integer
+        broken_at_index:
+          type: ["integer", "null"]
+        broken_id:
+          type: ["string", "null"]
+        expected_prev_hash:
+          type: ["string", "null"]
+        actual_prev_hash:
+          type: ["string", "null"]
+        expected_hash:
+          type: ["string", "null"]
+        actual_hash:
+          type: ["string", "null"]
+        reason:
+          type: ["string", "null"]
+
+    PurposeAdvisorResult:
+      type: object
+      required: [decision, reason, confidence, escalate, mode, escalated_keywords, pii_redactions]
+      properties:
+        decision:
+          type: string
+          enum: [consent_required, notice_only]
+        reason:
+          type: string
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        escalate:
+          type: boolean
+        mode:
+          type: string
+          enum: [llm, deterministic_off]
+        escalated_keywords:
+          type: array
+          items:
+            type: string
+        pii_redactions:
+          type: integer
+
+    ValidatorResult:
+      type: object
+      required: [valid, mode, violations, checked_rules]
+      properties:
+        valid:
+          type: boolean
+        mode:
+          type: string
+          enum: [llm, deterministic_off]
+        violations:
+          type: array
+          items:
+            type: object
+            required: [code, message, severity]
+            properties:
+              code:
+                type: string
+              message:
+                type: string
+              severity:
+                type: string
+                enum: [error]
+        checked_rules:
+          type: array
+          items:
+            type: string
