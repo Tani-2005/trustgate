@@ -1,0 +1,114 @@
+{
+  "principal": {
+    "id": "prin-100234",
+    "cbs_customer_id": "100234",
+    "masked_mobile": "******7019",
+    "language": "en",
+    "kyc_status": "verified",
+    "is_minor": false,
+    "cache_epoch": 1,
+    "counts": {
+      "active": 2,
+      "pending": 1,
+      "expired": 1,
+      "withdrawn": 1
+    }
+  },
+  "consents": [
+    {
+      "id": "C-5005",
+      "purpose_code": "ACCOUNT_INSIGHTS",
+      "purpose_title": "Personalized financial insights",
+      "status": "active",
+      "channel": "otp",
+      "source": "direct",
+      "cm_artefact_ref": null,
+      "supersedes_consent_id": null,
+      "notice_version": "v1.0-en",
+      "granted_at": "2026-12-20T14:00:00.000Z",
+      "withdrawn_at": null,
+      "expires_at": "2027-12-20T14:00:00.000Z",
+      "notification_flagged": true
+    },
+    {
+      "id": "C-5002",
+      "purpose_code": "CO_LENDING_SHARING",
+      "purpose_title": "Co-lending partner data sharing",
+      "status": "pending",
+      "channel": "print_handover",
+      "source": "direct",
+      "cm_artefact_ref": null,
+      "supersedes_consent_id": null,
+      "notice_version": "v1.0-en",
+      "granted_at": null,
+      "withdrawn_at": null,
+      "expires_at": null,
+      "notification_flagged": false
+    },
+    {
+      "id": "C-5001",
+      "purpose_code": "MARKETING_WHATSAPP",
+      "purpose_title": "WhatsApp promotional offers",
+      "status": "active",
+      "channel": "whatsapp",
+      "source": "direct",
+      "cm_artefact_ref": null,
+      "supersedes_consent_id": null,
+      "notice_version": "v2.1-en",
+      "granted_at": "2026-12-01T10:00:00.000Z",
+      "withdrawn_at": null,
+      "expires_at": "2027-12-01T10:00:00.000Z",
+      "notification_flagged": false
+    },
+    {
+      "id": "C-5003",
+      "purpose_code": "CREDIT_BUREAU_ENQUIRY",
+      "purpose_title": "Credit bureau enquiry",
+      "status": "expired",
+      "channel": "otp",
+      "source": "direct",
+      "cm_artefact_ref": null,
+      "supersedes_consent_id": null,
+      "notice_version": "v1.4-en",
+      "granted_at": "2026-01-15T09:00:00.000Z",
+      "withdrawn_at": null,
+      "expires_at": "2026-07-15T09:00:00.000Z",
+      "notification_flagged": false
+    },
+    {
+      "id": "C-5004",
+      "purpose_code": "MARKETING_WHATSAPP",
+      "purpose_title": "WhatsApp promotional offers",
+      "status": "withdrawn",
+      "channel": "otp",
+      "source": "direct",
+      "cm_artefact_ref": null,
+      "supersedes_consent_id": null,
+      "notice_version": "v2.1-en",
+      "granted_at": "2025-11-20T08:30:00.000Z",
+      "withdrawn_at": "2026-10-10T11:00:00.000Z",
+      "expires_at": "2026-11-20T08:30:00.000Z",
+      "notification_flagged": false
+    }
+  ],
+  "notice_only_items": [
+    {
+      "purpose_code": "ACCOUNT_KYC",
+      "title": "Account opening & KYC (RBI/PMLA)",
+      "law_ref": "RBI Master Direction KYC",
+      "description": "Customer identification and due diligence mandated under RBI KYC Master Direction and PMLA."
+    },
+    {
+      "purpose_code": "AML_SCREENING",
+      "title": "AML screening & regulatory reporting",
+      "law_ref": "PMLA 2002 Sec. 12 (5 Years)",
+      "description": "Ongoing transaction monitoring and statutory financial crime compliance under PMLA."
+    },
+    {
+      "purpose_code": "TXN_PROCESSING",
+      "title": "Transaction processing",
+      "law_ref": "PMLA 2002 Sec. 12 (5 Years)",
+      "description": "Execution and settlement of customer-initiated banking instructions and payments."
+    }
+  ]
+}
