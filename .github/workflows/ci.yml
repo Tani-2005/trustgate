@@ -106,3 +106,20 @@ jobs:
           test "$AFTER_STATUS" = "expired"
           test "$AFTER_EPOCH" -gt "$BEFORE_EPOCH"
           test "$ERASURE_CNT" -eq 1
+
+  sdk-compile:
+    name: CBS Client SDKs compile check (.NET 8 & Java 17)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Compile .NET 8 CBS client SDK
+        run: dotnet build sdks/dotnet/TrustGate.Client.csproj -c Release
+      - name: Compile Java 17 CBS client SDK
+        run: javac -d /tmp/tg-java-out sdks/java/TrustGateClient.java

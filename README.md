@@ -26,6 +26,8 @@
 | `src/job-runner.ts` | Standalone `--once` CronJob/CLI runner (`npm run jobs:run`) for retention expiry, minor-to-adult flags, and CERT-In 6h / DPDP 72h breach SLA summaries |
 | `src/api.ts`, `src/server.ts` | Zero-dependency HTTP API server with CORS, fail-closed tenant/JWT auth, idempotency cache, and UAT-only guards |
 | `web/` | Strictly 3-screen React + TypeScript + Tailwind console (`/`, `/status`, `/ops`) |
+| `sdks/` | Zero-dependency fail-closed CBS client SDKs for `.NET 8+` and `Java 17+` |
+| `docs/` | Bank/CBS demo script (`BANK_DEMO_SCRIPT.md`) and production checklist (`PRODUCTION_CHECKLIST.md`) |
 | `lovable/` | Integration notes and seed fixture for Lovable handoff |
 | `.github/workflows/ci.yml` | CI matrix: `LLM_ENABLED=false`, `LLM_ENABLED=true`, `web` verify/build, and live Postgres 16 invariants |
 
