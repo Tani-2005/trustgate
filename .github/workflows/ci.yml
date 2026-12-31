@@ -1,0 +1,85 @@
+name: TrustGate CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-deterministic-off:
+    name: Backend tests (LLM_ENABLED=false)
+    runs-on: ubuntu-latest
+    env:
+      LLM_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Run unit, contract, integration, and security tests
+        run: npm run test:all
+
+  backend-llm-enabled:
+    name: Backend tests (LLM_ENABLED=true)
+    runs-on: ubuntu-latest
+    env:
+      LLM_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Run unit, contract, integration, and security tests
+        run: npm run test:all
+
+  web-verify:
+    name: Web typecheck, tests, and production build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+      - name: Vitest suite
+        run: npm test
+      - name: Production build
+        run: npm run build
+
+  postgres-invariants:
+    name: PostgreSQL 16 schema, RLS, and trigger invariants
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: trustgate
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: trustgate_ci_password
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+        ports:
+          - 5432:5432
+    env:
+      PGPASSWORD: trustgate_ci_password
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply schema.sql and seed.sql
+        run: |
+          psql -h 127.0.0.1 -U postgres -d trustgate -v ON_ERROR_STOP=1 -f db/schema.sql
+          psql -h 127.0.0.1 -U postgres -d trustgate -v ON_ERROR_STOP=1 -f db/seed.sql
+      - name: Verify RLS, append-only triggers, renewal immutability, and epoch guard
+        run: |
+          psql -h 127.0.0.1 -U postgres -d trustgate -v ON_ERROR_STOP=1 -f db/verify-invariants.sql
