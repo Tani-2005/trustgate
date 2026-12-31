@@ -1,5 +1,11 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { canonicalizeJson, type JsonObject } from "./audit.ts";
+import {
+  assertMakerCheckerSegregation,
+  assertRoleAllowed,
+  verifyHs256Jwt,
+  type TrustGateRole,
+} from "./auth.ts";
 import type { PostgresTrustGateAdapter } from "./pg-store.ts";
 import {
   createOtpChallenge,
@@ -43,6 +49,7 @@ export interface TrustGateApiOptions {
   readonly env?: "uat" | "production";
   readonly llmEnabled?: boolean;
   readonly cmWebhookSecret?: string;
+  readonly jwtSecret?: string;
   readonly allowedOrigins?: readonly string[];
   readonly demoOtpCode?: string;
 }
@@ -360,12 +367,15 @@ function parseJwtPayload(token: string): Record<string, unknown> {
 interface AuthContext {
   readonly tenantId: string;
   readonly actor: string;
+  readonly role?: TrustGateRole;
 }
 
-function resolveTenantContext(
+async function resolveTenantContext(
   req: IncomingMessage,
   store: InMemoryTrustGateStore,
-): AuthContext {
+  pgAdapter: PostgresTrustGateAdapter | null,
+  jwtSecret: string | undefined,
+): Promise<AuthContext> {
   const rawHeaderTenant = req.headers["x-tenant-id"];
   if (Array.isArray(rawHeaderTenant)) {
     const distinct = new Set(rawHeaderTenant.map((v) => v.trim()).filter(Boolean));
@@ -383,6 +393,7 @@ function resolveTenantContext(
   const authHeader = getHeaderSingle(req, "authorization")?.trim();
   let jwtTenant: string | undefined;
   let actor = "api-client";
+  let role: TrustGateRole | undefined;
 
   if (authHeader && authHeader.length > 0) {
     const match = /^Bearer\s+(\S+)$/i.exec(authHeader);
@@ -393,7 +404,9 @@ function resolveTenantContext(
         "Authorization header must use Bearer token format.",
       );
     }
-    const payload = parseJwtPayload(match[1]);
+    const payload = jwtSecret
+      ? (verifyHs256Jwt(match[1], jwtSecret) as Record<string, unknown>)
+      : parseJwtPayload(match[1]);
     if (payload["tenant_id"] !== undefined) {
       if (typeof payload["tenant_id"] !== "string" || payload["tenant_id"].trim().length === 0) {
         throw new TrustGateError(
@@ -408,6 +421,16 @@ function resolveTenantContext(
       actor = payload["sub"].trim();
     } else if (typeof payload["actor"] === "string" && payload["actor"].trim().length > 0) {
       actor = payload["actor"].trim();
+    }
+    if (
+      payload["role"] === "officer" ||
+      payload["role"] === "checker" ||
+      payload["role"] === "dpo" ||
+      payload["role"] === "cbs_service" ||
+      payload["role"] === "admin" ||
+      payload["role"] === "viewer"
+    ) {
+      role = payload["role"];
     }
   }
 
@@ -429,9 +452,13 @@ function resolveTenantContext(
   }
 
   // Fails closed with 403 unknown_tenant when tenant does not exist.
-  store.getTenant(tenantId);
+  if (pgAdapter) {
+    await pgAdapter.getTenant(tenantId);
+  } else {
+    store.getTenant(tenantId);
+  }
 
-  return { tenantId, actor };
+  return role !== undefined ? { tenantId, actor, role } : { tenantId, actor };
 }
 
 function addDaysIso(baseIso: string, days: number): string {
@@ -588,10 +615,13 @@ export function createTrustGateRuntime(
   options: TrustGateApiOptions = {},
 ): TrustGateRuntime {
   const store = options.store ?? new InMemoryTrustGateStore();
+  const pgAdapter = options.pgAdapter ?? null;
   const env: "uat" | "production" = options.env ?? "uat";
   const cmWebhookSecret = options.cmWebhookSecret ?? DEFAULT_CM_SECRET;
+  const jwtSecret = options.jwtSecret;
   const allowedOrigins = options.allowedOrigins;
   const demoOtpCode = options.demoOtpCode;
+  const makerByConsentId = new Map<string, string>();
 
   async function handler(
     req: IncomingMessage,
@@ -636,8 +666,8 @@ export function createTrustGateRuntime(
         return;
       }
 
-      const auth = resolveTenantContext(req, store);
-      const { tenantId, actor } = auth;
+      const auth = await resolveTenantContext(req, store, pgAdapter, jwtSecret);
+      const { tenantId, actor, role } = auth;
 
       // Enforce UAT-only guard unconditionally in production.
       if (
@@ -682,7 +712,9 @@ export function createTrustGateRuntime(
           }),
         );
 
-        const existing = store.getIdempotency(tenantId, idempotencyKey);
+        const existing = pgAdapter
+          ? await pgAdapter.getIdempotency(tenantId, idempotencyKey)
+          : store.getIdempotency(tenantId, idempotencyKey);
         if (existing) {
           if (existing.request_hash === requestHash) {
             sendJson(res, existing.status_code, existing.response_json, {
@@ -700,9 +732,9 @@ export function createTrustGateRuntime(
         }
       }
 
-      const sendMutation = (statusCode: number, payload: unknown): void => {
+      const sendMutation = async (statusCode: number, payload: unknown): Promise<void> => {
         if (idempotencyKey !== null) {
-          store.setIdempotency({
+          const rec = {
             tenant_id: tenantId,
             key: idempotencyKey,
             method,
@@ -711,7 +743,12 @@ export function createTrustGateRuntime(
             status_code: statusCode,
             response_json: payload,
             created_at: store.nowIso(),
-          });
+          };
+          if (pgAdapter) {
+            await pgAdapter.setIdempotency(rec);
+          } else {
+            store.setIdempotency(rec);
+          }
         }
         sendJson(res, statusCode, payload);
       };
@@ -734,6 +771,15 @@ export function createTrustGateRuntime(
             'Query parameter "lang" must be one of "en", "kn", or "hi".',
           );
         }
+        if (pgAdapter) {
+          const noticeView = await pgAdapter.getCurrentNotice(
+            tenantId,
+            purpose,
+            rawLang as SupportedLanguage,
+          );
+          sendJson(res, 200, noticeView);
+          return;
+        }
         const notice = store.getCurrentNotice(
           tenantId,
           purpose,
@@ -747,7 +793,9 @@ export function createTrustGateRuntime(
       const principalMatch = /^\/v1\/principals\/([^/]+)\/consents$/.exec(pathname);
       if (method === "GET" && principalMatch && principalMatch[1]) {
         const principalId = safeDecodeSegment(principalMatch[1]);
-        const hub = store.getPrincipalConsentHub(tenantId, principalId);
+        const hub = pgAdapter
+          ? await pgAdapter.getPrincipalConsentHub(tenantId, principalId)
+          : store.getPrincipalConsentHub(tenantId, principalId);
         sendJson(res, 200, hub);
         return;
       }
@@ -766,7 +814,9 @@ export function createTrustGateRuntime(
           return;
         }
         try {
-          const check = store.checkConsent(tenantId, principal, purpose);
+          const check = pgAdapter
+            ? await pgAdapter.checkConsent(tenantId, principal, purpose)
+            : store.checkConsent(tenantId, principal, purpose);
           sendJson(res, check.statusCode, check.body);
         } catch {
           const failClosed: ConsentCheckResponse = {
@@ -887,7 +937,7 @@ export function createTrustGateRuntime(
             notification_status: "not_applicable",
             challenge_id: challenge.id,
           };
-          sendMutation(201, outcome);
+          await sendMutation(201, outcome);
           return;
         }
 
@@ -905,6 +955,7 @@ export function createTrustGateRuntime(
             actor,
             idempotency_key: idempotencyKey,
           });
+          makerByConsentId.set(consent.id, actor);
           const outcome: ConsentOutcomeView = {
             consent: store.toConsentView(consent),
             outcome_label: "Pending Approval",
@@ -912,7 +963,7 @@ export function createTrustGateRuntime(
             notification_status: "not_applicable",
             challenge_id: null,
           };
-          sendMutation(201, outcome);
+          await sendMutation(201, outcome);
           return;
         }
 
@@ -962,7 +1013,7 @@ export function createTrustGateRuntime(
                 ? { simulate_sms_failure: simulateSmsFailure }
                 : {}),
             });
-            sendMutation(201, outcome);
+            await sendMutation(201, outcome);
             return;
           }
 
@@ -1016,7 +1067,7 @@ export function createTrustGateRuntime(
               notification_status: delivery.status,
               challenge_id: null,
             };
-            sendMutation(201, outcome);
+            await sendMutation(201, outcome);
             return;
           }
 
@@ -1040,7 +1091,7 @@ export function createTrustGateRuntime(
             notification_status: "not_applicable",
             challenge_id: null,
           };
-          sendMutation(201, outcome);
+          await sendMutation(201, outcome);
           return;
         }
 
@@ -1065,7 +1116,7 @@ export function createTrustGateRuntime(
           notification_status: "not_applicable",
           challenge_id: null,
         };
-        sendMutation(201, outcome);
+        await sendMutation(201, outcome);
         return;
       }
 
@@ -1118,17 +1169,40 @@ export function createTrustGateRuntime(
             ? { simulate_sms_failure: simulateSmsFailure }
             : {}),
         });
-        sendMutation(200, outcome);
+        await sendMutation(200, outcome);
         return;
       }
 
       // --- POST /v1/consents/:id/withdraw ---
       const withdrawMatch = /^\/v1\/consents\/([^/]+)\/withdraw$/.exec(pathname);
       if (method === "POST" && withdrawMatch && withdrawMatch[1]) {
+        assertRoleAllowed(role, ["officer", "checker", "dpo", "cbs_service", "admin"], "consent.withdraw");
         const consentId = safeDecodeSegment(withdrawMatch[1]);
         const reason = optionalString(body, "reason");
         const bodyActor = optionalString(body, "actor")?.trim();
         const effectiveActor = bodyActor && bodyActor.length > 0 ? bodyActor : actor;
+
+        if (pgAdapter) {
+          const erasureTaskId = store.newRecordId("er");
+          const auditEntryId = store.newRecordId("aud");
+          const { consent: updated, newEpoch } = await pgAdapter.withdrawConsentAtomic(
+            tenantId,
+            consentId,
+            effectiveActor,
+            erasureTaskId,
+            auditEntryId,
+          );
+          const payload: WithdrawConsentResponse = {
+            consent: updated,
+            new_cache_epoch: newEpoch,
+            stopped_summary: `All non-statutory processing for "${updated.purpose_title}" (${updated.purpose_code}) has stopped immediately and downstream processors have been notified (cache epoch ${newEpoch}).`,
+            continuing_summary:
+              "Statutory banking records (KYC, AML screening, transaction processing, and PMLA 5-year retention under law) continue unaffected because they are based on legal obligation, not consent.",
+            erasure_task_id: erasureTaskId,
+          };
+          await sendMutation(200, payload);
+          return;
+        }
 
         const existing = store.getConsentById(tenantId, consentId);
         const purpose = store.getPurposeById(tenantId, existing.purpose_id);
@@ -1156,16 +1230,40 @@ export function createTrustGateRuntime(
             "Statutory banking records (KYC, AML screening, transaction processing, and PMLA 5-year retention under law) continue unaffected because they are based on legal obligation, not consent.",
           erasure_task_id: erasureTask.id,
         };
-        sendMutation(200, payload);
+        await sendMutation(200, payload);
         return;
       }
 
       // --- POST /v1/consents/:id/approve ---
       const approveMatch = /^\/v1\/consents\/([^/]+)\/approve$/.exec(pathname);
       if (method === "POST" && approveMatch && approveMatch[1]) {
+        assertRoleAllowed(role, ["checker", "dpo", "admin"], "consent.approve");
         const consentId = safeDecodeSegment(approveMatch[1]);
         const checkerId = requireNonEmptyString(body, "checker_id", "missing_checker_id");
         const remarks = optionalString(body, "remarks");
+        assertMakerCheckerSegregation(makerByConsentId.get(consentId), checkerId);
+
+        if (pgAdapter) {
+          const expiresIso = addDaysIso(store.nowIso(), 365);
+          const auditEntryId = store.newRecordId("aud");
+          const { consent: updated } = await pgAdapter.approveConsentAtomic(
+            tenantId,
+            consentId,
+            checkerId,
+            expiresIso,
+            auditEntryId,
+            idempotencyKey,
+          );
+          const outcome: ConsentOutcomeView = {
+            consent: updated,
+            outcome_label: "Active",
+            receipt_text: null,
+            notification_status: "queued",
+            challenge_id: null,
+          };
+          await sendMutation(200, outcome);
+          return;
+        }
 
         const existing = store.getConsentById(tenantId, consentId);
         if (existing.status !== "pending") {
@@ -1220,7 +1318,7 @@ export function createTrustGateRuntime(
           notification_status: delivery.status,
           challenge_id: null,
         };
-        sendMutation(200, outcome);
+        await sendMutation(200, outcome);
         return;
       }
 
@@ -1331,7 +1429,7 @@ export function createTrustGateRuntime(
             notification_status: "not_applicable",
             challenge_id: null,
           };
-          sendMutation(202, outcome);
+          await sendMutation(202, outcome);
           return;
         }
 
@@ -1382,7 +1480,7 @@ export function createTrustGateRuntime(
           notification_status: "not_applicable",
           challenge_id: null,
         };
-        sendMutation(202, outcome);
+        await sendMutation(202, outcome);
         return;
       }
 
@@ -1400,13 +1498,17 @@ export function createTrustGateRuntime(
           }
           statusFilter = statusParam as ErasureStatus;
         }
-        sendJson(res, 200, { items: store.listErasureTasks(tenantId, statusFilter) });
+        const items = pgAdapter
+          ? await pgAdapter.listErasureTasks(tenantId, statusFilter)
+          : store.listErasureTasks(tenantId, statusFilter);
+        sendJson(res, 200, { items });
         return;
       }
 
       // --- PATCH /v1/erasure-tasks/:id ---
       const erasureMatch = /^\/v1\/erasure-tasks\/([^/]+)$/.exec(pathname);
       if (method === "PATCH" && erasureMatch && erasureMatch[1]) {
+        assertRoleAllowed(role, ["officer", "checker", "dpo", "admin"], "erasure.update");
         const taskId = safeDecodeSegment(erasureMatch[1]);
         const status = requireNonEmptyString(body, "status");
         if (status !== "done" && status !== "held") {
@@ -1422,24 +1524,31 @@ export function createTrustGateRuntime(
           body["processor_acks"] !== undefined
             ? validateProcessorAcks(body["processor_acks"])
             : undefined;
-        const updated = store.updateErasureTask(
-          tenantId,
-          taskId,
-          {
-            status,
-            ...(heldByRuleId !== undefined ? { held_by_rule_id: heldByRuleId } : {}),
-            ...(holdReason !== undefined ? { hold_reason: holdReason } : {}),
-            ...(processorAcks !== undefined ? { processor_acks: processorAcks } : {}),
-          },
-          actor,
-        );
-        sendMutation(200, updated);
+        const updatePayload = {
+          status: status as "done" | "held",
+          ...(heldByRuleId !== undefined ? { held_by_rule_id: heldByRuleId } : {}),
+          ...(holdReason !== undefined ? { hold_reason: holdReason } : {}),
+          ...(processorAcks !== undefined ? { processor_acks: processorAcks } : {}),
+        };
+        const updated = pgAdapter
+          ? await pgAdapter.updateErasureTask(
+              tenantId,
+              taskId,
+              updatePayload,
+              actor,
+              store.newRecordId("aud"),
+            )
+          : store.updateErasureTask(tenantId, taskId, updatePayload, actor);
+        await sendMutation(200, updated);
         return;
       }
 
       // --- GET /v1/rights-requests ---
       if (method === "GET" && pathname === "/v1/rights-requests") {
-        sendJson(res, 200, { items: store.listRightsRequests(tenantId) });
+        const items = pgAdapter
+          ? await pgAdapter.listRightsRequests(tenantId)
+          : store.listRightsRequests(tenantId);
+        sendJson(res, 200, { items });
         return;
       }
 
@@ -1455,14 +1564,23 @@ export function createTrustGateRuntime(
           );
         }
         const summary = requireNonEmptyString(body, "summary");
-        const created = store.createRightsRequest({
-          tenant_id: tenantId,
-          principal_id: principalId,
-          type: typeRaw as RightsRequestType,
-          summary,
-          actor,
-        });
-        sendMutation(201, created);
+        const created = pgAdapter
+          ? await pgAdapter.createRightsRequest(tenantId, {
+              id: store.newRecordId("rr"),
+              principal_id: principalId,
+              type: typeRaw as RightsRequestType,
+              summary,
+              actor,
+              audit_entry_id: store.newRecordId("aud"),
+            })
+          : store.createRightsRequest({
+              tenant_id: tenantId,
+              principal_id: principalId,
+              type: typeRaw as RightsRequestType,
+              summary,
+              actor,
+            });
+        await sendMutation(201, created);
         return;
       }
 
@@ -1478,20 +1596,32 @@ export function createTrustGateRuntime(
           );
         }
         const resolutionNote = optionalString(body, "resolution_note");
-        const updated = store.updateRightsRequest(
-          tenantId,
-          id,
-          statusRaw as RightsRequestStatus,
-          resolutionNote,
-          actor,
-        );
-        sendMutation(200, updated);
+        const updated = pgAdapter
+          ? await pgAdapter.updateRightsRequest(
+              tenantId,
+              id,
+              statusRaw as RightsRequestStatus,
+              resolutionNote ?? null,
+              actor,
+              store.newRecordId("aud"),
+            )
+          : store.updateRightsRequest(
+              tenantId,
+              id,
+              statusRaw as RightsRequestStatus,
+              resolutionNote,
+              actor,
+            );
+        await sendMutation(200, updated);
         return;
       }
 
       // --- GET /v1/breaches ---
       if (method === "GET" && pathname === "/v1/breaches") {
-        sendJson(res, 200, { items: store.listBreaches(tenantId) });
+        const items = pgAdapter
+          ? await pgAdapter.listBreaches(tenantId)
+          : store.listBreaches(tenantId);
+        sendJson(res, 200, { items });
         return;
       }
 
@@ -1523,16 +1653,27 @@ export function createTrustGateRuntime(
           );
         }
         const summary = optionalString(body, "summary");
-        const created = store.createBreachCase({
-          tenant_id: tenantId,
-          title,
-          severity: severityRaw as BreachSeverity,
-          aware_at: awareAt,
-          affected_count: affectedCount,
-          actor,
-          ...(summary !== undefined ? { summary } : {}),
-        });
-        sendMutation(201, created);
+        const created = pgAdapter
+          ? await pgAdapter.createBreachCase(tenantId, {
+              id: store.newRecordId("br"),
+              title,
+              severity: severityRaw as BreachSeverity,
+              aware_at: awareAt,
+              affected_count: affectedCount,
+              actor,
+              audit_entry_id: store.newRecordId("aud"),
+              ...(summary !== undefined ? { summary } : {}),
+            })
+          : store.createBreachCase({
+              tenant_id: tenantId,
+              title,
+              severity: severityRaw as BreachSeverity,
+              aware_at: awareAt,
+              affected_count: affectedCount,
+              actor,
+              ...(summary !== undefined ? { summary } : {}),
+            });
+        await sendMutation(201, created);
         return;
       }
 
@@ -1555,59 +1696,69 @@ export function createTrustGateRuntime(
             `Invalid breach status "${statusRaw}".`,
           );
         }
-        const updated = store.updateBreachCase(
-          tenantId,
-          breachId,
-          {
-            ...(boardInitial !== undefined
-              ? {
-                  board_initial_sent_at: parseIsoTimestampField(
-                    boardInitial,
-                    "board_initial_sent_at",
-                  ),
-                }
-              : {}),
-            ...(individualsIntimated !== undefined
-              ? {
-                  individuals_intimated_at: parseIsoTimestampField(
-                    individualsIntimated,
-                    "individuals_intimated_at",
-                  ),
-                }
-              : {}),
-            ...(boardReportSent !== undefined
-              ? {
-                  board_report_sent_at: parseIsoTimestampField(
-                    boardReportSent,
-                    "board_report_sent_at",
-                  ),
-                }
-              : {}),
-            ...(extensionUntil !== undefined
-              ? {
-                  extension_until: parseIsoTimestampField(
-                    extensionUntil,
-                    "extension_until",
-                  ),
-                }
-              : {}),
-            ...(statusRaw !== undefined ? { status: statusRaw as BreachStatus } : {}),
-          },
-          actor,
-        );
-        sendMutation(200, updated);
+        const patch = {
+          ...(boardInitial !== undefined
+            ? {
+                board_initial_sent_at: parseIsoTimestampField(
+                  boardInitial,
+                  "board_initial_sent_at",
+                ),
+              }
+            : {}),
+          ...(individualsIntimated !== undefined
+            ? {
+                individuals_intimated_at: parseIsoTimestampField(
+                  individualsIntimated,
+                  "individuals_intimated_at",
+                ),
+              }
+            : {}),
+          ...(boardReportSent !== undefined
+            ? {
+                board_report_sent_at: parseIsoTimestampField(
+                  boardReportSent,
+                  "board_report_sent_at",
+                ),
+              }
+            : {}),
+          ...(extensionUntil !== undefined
+            ? {
+                extension_until: parseIsoTimestampField(
+                  extensionUntil,
+                  "extension_until",
+                ),
+              }
+            : {}),
+          ...(statusRaw !== undefined ? { status: statusRaw as BreachStatus } : {}),
+        };
+        const updated = pgAdapter
+          ? await pgAdapter.updateBreachCase(
+              tenantId,
+              breachId,
+              patch,
+              actor,
+              store.newRecordId("aud"),
+            )
+          : store.updateBreachCase(tenantId, breachId, patch, actor);
+        await sendMutation(200, updated);
         return;
       }
 
       // --- GET /v1/audit ---
       if (method === "GET" && pathname === "/v1/audit") {
-        sendJson(res, 200, { items: store.listAuditEntries(tenantId) });
+        const items = pgAdapter
+          ? await pgAdapter.listAuditEntries(tenantId)
+          : store.listAuditEntries(tenantId);
+        sendJson(res, 200, { items });
         return;
       }
 
       // --- GET /v1/audit/verify ---
       if (method === "GET" && pathname === "/v1/audit/verify") {
-        sendJson(res, 200, store.verifyAudit(tenantId));
+        const result = pgAdapter
+          ? await pgAdapter.verifyAuditChain(tenantId)
+          : store.verifyAudit(tenantId);
+        sendJson(res, 200, result);
         return;
       }
 
@@ -1618,7 +1769,7 @@ export function createTrustGateRuntime(
         const newValue = requireNonEmptyString(body, "new_value");
         store.simulateAuditTamper(tenantId, auditId, field, newValue);
         const verify = store.verifyAudit(tenantId);
-        sendMutation(200, {
+        await sendMutation(200, {
           tampered: true,
           audit_id: auditId,
           field,
@@ -1672,7 +1823,7 @@ export function createTrustGateRuntime(
           escalated_keywords: advice.escalated_keywords,
           pii_redactions: masked.redaction_count,
         };
-        sendMutation(200, result);
+        await sendMutation(200, result);
         return;
       }
 
@@ -1749,7 +1900,7 @@ export function createTrustGateRuntime(
             break;
           }
         }
-        sendMutation(200, evalResult);
+        await sendMutation(200, evalResult);
         return;
       }
 
@@ -1772,16 +1923,17 @@ export function createTrustGateRuntime(
           "consent_service",
           { consent_service_enabled: nextState },
         );
-        sendMutation(200, { consent_service_enabled: nextState });
+        await sendMutation(200, { consent_service_enabled: nextState });
         return;
       }
 
       // --- GET /v1/notifications ---
       if (method === "GET" && pathname === "/v1/notifications") {
         const consentId = url.searchParams.get("consent_id")?.trim() || undefined;
-        sendJson(res, 200, {
-          items: store.listNotifications(tenantId, consentId),
-        });
+        const items = pgAdapter
+          ? await pgAdapter.listNotifications(tenantId, consentId)
+          : store.listNotifications(tenantId, consentId);
+        sendJson(res, 200, { items });
         return;
       }
 

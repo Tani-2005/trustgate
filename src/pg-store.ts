@@ -1446,6 +1446,96 @@ export class PostgresTrustGateAdapter {
       );
     });
   }
+
+  async getTenant(tenantId: string): Promise<{
+    readonly id: string;
+    readonly vendor_id: string;
+    readonly bank_name: string;
+    readonly dpo_contact: string;
+    readonly grievance_contact: string;
+  }> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const res = await client.query<{
+        id: string;
+        vendor_id: string;
+        bank_name: string;
+        dpo_contact: string;
+        grievance_contact: string;
+      }>(
+        `SELECT id, vendor_id, bank_name, dpo_contact, grievance_contact
+         FROM tenant WHERE id = $1 LIMIT 1`,
+        [tenantId],
+      );
+      const row = res.rows[0];
+      if (!row) {
+        throw new TrustGateError(403, "unknown_tenant", "Tenant not authorized.");
+      }
+      return row;
+    });
+  }
+
+  async updateBreachCase(
+    tenantId: string,
+    id: string,
+    patch: {
+      readonly board_initial_sent_at?: string;
+      readonly individuals_intimated_at?: string;
+      readonly board_report_sent_at?: string;
+      readonly extension_until?: string;
+      readonly status?: BreachStatus;
+    },
+    actor: string,
+    auditEntryId: string,
+  ): Promise<BreachCaseView> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const res = await client.query<{
+        id: string;
+        title: string;
+        severity: BreachSeverity;
+        aware_at: string | Date;
+        affected_count: number;
+        board_initial_sent_at: string | Date | null;
+        individuals_intimated_at: string | Date | null;
+        board_report_due_at: string | Date;
+        board_report_sent_at: string | Date | null;
+        extension_until: string | Date | null;
+        status: BreachStatus;
+      }>(
+        `UPDATE breach_case
+         SET board_initial_sent_at = COALESCE($2::timestamptz, board_initial_sent_at),
+             individuals_intimated_at = COALESCE($3::timestamptz, individuals_intimated_at),
+             board_report_sent_at = COALESCE($4::timestamptz, board_report_sent_at),
+             extension_until = COALESCE($5::timestamptz, extension_until),
+             status = COALESCE($6, status)
+         WHERE id = $1
+         RETURNING id, title, severity, aware_at, affected_count, board_initial_sent_at,
+                   individuals_intimated_at, board_report_due_at, board_report_sent_at,
+                   extension_until, status`,
+        [
+          id,
+          patch.board_initial_sent_at ?? null,
+          patch.individuals_intimated_at ?? null,
+          patch.board_report_sent_at ?? null,
+          patch.extension_until ?? null,
+          patch.status ?? null,
+        ],
+      );
+      const row = res.rows[0];
+      if (!row) {
+        throw new TrustGateError(404, "breach_not_found", "Breach case not found.");
+      }
+      await this.appendAuditInTx(client, tenantId, {
+        id: auditEntryId,
+        actor,
+        action: "breach.updated",
+        entity: "breach_case",
+        entity_id: row.id,
+        metadata_json: { status: row.status, extension_until: toIsoOrNull(row.extension_until) },
+        ts: this.now().toISOString(),
+      });
+      return this.mapBreachRow(row);
+    });
+  }
 }
 
 export class PostgresRuntimeConfigError extends Error {

@@ -36,6 +36,7 @@ const llmEnabled =
     : process.env["LLM_ENABLED"].toLowerCase() !== "false";
 const cmWebhookSecret =
   process.env["CM_WEBHOOK_SECRET"]?.trim() || "trustgate-uat-cm-secret";
+const jwtSecret = process.env["JWT_SECRET"]?.trim() || undefined;
 const allowedOrigins = parseCorsOrigins(process.env["CORS_ORIGIN"]);
 const demoOtpCode =
   env === "uat" && /^\d{6}$/.test(process.env["DEMO_OTP_CODE"]?.trim() ?? "")
@@ -55,6 +56,7 @@ const runtime = createTrustGateRuntime({
   env,
   llmEnabled,
   cmWebhookSecret,
+  ...(jwtSecret !== undefined ? { jwtSecret } : {}),
   ...(pgInit ? { pgAdapter: pgInit.adapter } : {}),
   ...(allowedOrigins !== undefined ? { allowedOrigins } : {}),
   ...(demoOtpCode !== undefined ? { demoOtpCode } : {}),

@@ -1,5 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { createTrustGateRuntime } from "../src/api.ts";
 import {
   PostgresRuntimeConfigError,
   PostgresTrustGateAdapter,
@@ -224,6 +226,49 @@ describe(
         const verify = await adapter.verifyAuditChain("bank-001");
         assert.equal(verify.valid, true);
         assert.equal(verify.checked_count, 4);
+
+        // 10. HTTP-level cutover test: createTrustGateRuntime delegates directly to pgAdapter.
+        const runtime = createTrustGateRuntime({ pgAdapter: adapter, env: "production" });
+        const server = createServer((req, res) => void runtime.handler(req, res));
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        const addr = server.address();
+        assert.ok(addr && typeof addr === "object");
+        const base = `http://127.0.0.1:${addr.port}`;
+        try {
+          const hubRes = await fetch(`${base}/v1/principals/100234/consents`, {
+            headers: { "X-Tenant-Id": "bank-001" },
+          });
+          assert.equal(hubRes.status, 200);
+          const hubJson = (await hubRes.json()) as { consents: Array<{ id: string; status: string }> };
+          assert.equal(hubJson.consents.find((c) => c.id === "C-5001")?.status, "withdrawn");
+          assert.equal(hubJson.consents.find((c) => c.id === "C-5006")?.status, "active");
+
+          const crossRes = await fetch(`${base}/v1/principals/100234/consents`, {
+            headers: { "X-Tenant-Id": "bank-002" },
+          });
+          assert.equal(crossRes.status, 404);
+
+          const audRes = await fetch(`${base}/v1/audit/verify`, {
+            headers: { "X-Tenant-Id": "bank-001" },
+          });
+          assert.equal(audRes.status, 200);
+          const audJson = (await audRes.json()) as { valid: boolean; checked_count: number };
+          assert.equal(audJson.valid, true);
+          assert.equal(audJson.checked_count, 4);
+
+          const uatBlocked = await fetch(`${base}/v1/audit/tamper`, {
+            method: "POST",
+            headers: {
+              "X-Tenant-Id": "bank-001",
+              "Content-Type": "application/json",
+              "Idempotency-Key": "pg-prod-block-01",
+            },
+            body: JSON.stringify({ audit_id: "aud-rt-1", field: "action", new_value: "x" }),
+          });
+          assert.equal(uatBlocked.status, 403);
+        } finally {
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
       } finally {
         await pool.end?.();
       }
