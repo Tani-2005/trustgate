@@ -23,6 +23,7 @@
 | `src/pg-store.ts` | PostgreSQL adapter (`withTenantTransaction`, fail-closed checks, atomic withdrawal, chain verification) |
 | `src/rails.ts` | Mock OTP (hashed, 5m TTL, max 3 attempts), WhatsApp customer-reply simulator, decoupled SMS retry queue, and Consent Manager HMAC/replay verifier |
 | `src/outbox.ts` | Transactional outbox worker, two-stage processor acks, and 90-day / 72-hour SLA calculators |
+| `src/job-runner.ts` | Standalone `--once` CronJob/CLI runner (`npm run jobs:run`) for retention expiry, minor-to-adult flags, and CERT-In 6h / DPDP 72h breach SLA summaries |
 | `src/api.ts`, `src/server.ts` | Zero-dependency HTTP API server with CORS, fail-closed tenant/JWT auth, idempotency cache, and UAT-only guards |
 | `web/` | Strictly 3-screen React + TypeScript + Tailwind console (`/`, `/status`, `/ops`) |
 | `lovable/` | Integration notes and seed fixture for Lovable handoff |
@@ -69,6 +70,16 @@ npm run dev -- --port 3000 --host 127.0.0.1
 ```powershell
 docker compose up -d
 docker exec -i trustgate-postgres psql -U postgres -d trustgate -v ON_ERROR_STOP=1 < db/verify-invariants.sql
+```
+
+### 5. Scheduled Lifecycle Jobs (`--once`)
+
+```powershell
+npm run jobs:run
+# With PostgreSQL (non-superuser trustgate_app):
+$env:DATABASE_URL="postgres://trustgate_app:pw@host:5432/trustgate?sslmode=verify-full"
+$env:JOB_TENANTS="bank-001"
+npm run jobs:run
 ```
 
 ---

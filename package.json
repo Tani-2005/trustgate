@@ -19,6 +19,7 @@
   },
   "scripts": {
     "start": "node src/server.ts",
+    "jobs:run": "node src/job-runner.ts --once",
     "test": "node --test test/audit.test.ts test/validator.test.ts test/contracts.test.ts",
     "test:all": "node --test test/*.test.ts"
   }

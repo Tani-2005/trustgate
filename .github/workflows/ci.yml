@@ -94,3 +94,15 @@ jobs:
           psql -h 127.0.0.1 -U postgres -d trustgate_runtime -v ON_ERROR_STOP=1 -c "ALTER ROLE trustgate_app WITH PASSWORD 'trustgate_app_pw'; GRANT USAGE ON SCHEMA public TO trustgate_app; GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO trustgate_app; REVOKE UPDATE, DELETE, TRUNCATE ON consent_event, audit_log FROM trustgate_app; GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO trustgate_app;"
           npm install --no-save pg
           DATABASE_URL="postgres://trustgate_app:trustgate_app_pw@127.0.0.1:5432/trustgate_runtime" node --test test/pg-runtime.test.ts
+      - name: Verify standalone lifecycle job runner (--once) against expired consent on Postgres 16
+        run: |
+          psql -h 127.0.0.1 -U postgres -d trustgate_runtime -v ON_ERROR_STOP=1 -c "SELECT set_config('app.tenant_id','bank-001',false); INSERT INTO consent (id, tenant_id, principal_id, purpose_id, notice_id, status, channel, source, granted_at, expires_at) VALUES ('C-5099', 'bank-001', 'prin-100234', 'pur-aeps', 'not-mkt-v21-en', 'active', 'print_handover', 'direct', '2025-01-01T00:00:00Z', '2026-01-01T00:00:00Z');"
+          BEFORE_EPOCH=$(psql -h 127.0.0.1 -U postgres -d trustgate_runtime -tAc "SELECT cache_epoch FROM data_principal WHERE id = 'prin-100234';")
+          DATABASE_URL="postgres://trustgate_app:trustgate_app_pw@127.0.0.1:5432/trustgate_runtime" JOB_TENANTS="bank-001" node src/job-runner.ts --once
+          AFTER_STATUS=$(psql -h 127.0.0.1 -U postgres -d trustgate_runtime -tAc "SELECT status FROM consent WHERE id = 'C-5099';")
+          AFTER_EPOCH=$(psql -h 127.0.0.1 -U postgres -d trustgate_runtime -tAc "SELECT cache_epoch FROM data_principal WHERE id = 'prin-100234';")
+          ERASURE_CNT=$(psql -h 127.0.0.1 -U postgres -d trustgate_runtime -tAc "SELECT count(*) FROM erasure_task WHERE consent_id = 'C-5099';")
+          echo "BEFORE_EPOCH=$BEFORE_EPOCH AFTER_EPOCH=$AFTER_EPOCH AFTER_STATUS=$AFTER_STATUS ERASURE_CNT=$ERASURE_CNT"
+          test "$AFTER_STATUS" = "expired"
+          test "$AFTER_EPOCH" -gt "$BEFORE_EPOCH"
+          test "$ERASURE_CNT" -eq 1

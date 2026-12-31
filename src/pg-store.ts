@@ -1536,6 +1536,233 @@ export class PostgresTrustGateAdapter {
       return this.mapBreachRow(row);
     });
   }
+
+  async findPurposeByCode(
+    tenantId: string,
+    purposeCode: string,
+  ): Promise<{
+    readonly id: string;
+    readonly code: string;
+    readonly title: string;
+    readonly legal_basis: "consent" | "legal_obligation";
+    readonly retention_days: number;
+  } | null> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const res = await client.query<{
+        id: string;
+        code: string;
+        title: string;
+        legal_basis: "consent" | "legal_obligation";
+        retention_days: number;
+      }>(
+        `SELECT id, code, title, legal_basis, retention_days
+         FROM purpose WHERE code = $1 LIMIT 1`,
+        [purposeCode.trim().toUpperCase()],
+      );
+      return res.rows[0] ?? null;
+    });
+  }
+
+  async findPrincipalAndActiveConsent(
+    tenantId: string,
+    principalIdOrCbs: string,
+    purposeId: string,
+  ): Promise<{
+    readonly principal_id: string;
+    readonly language: SupportedLanguage;
+    readonly active_consent_id: string | null;
+  }> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const pRes = await client.query<{ id: string; language: SupportedLanguage }>(
+        `SELECT id, language FROM data_principal
+         WHERE id = $1 OR cbs_customer_id = $1 LIMIT 1`,
+        [principalIdOrCbs],
+      );
+      const p = pRes.rows[0];
+      if (!p) {
+        throw new TrustGateError(
+          404,
+          "principal_not_found",
+          `Principal "${principalIdOrCbs}" not found in tenant.`,
+        );
+      }
+      const cRes = await client.query<{ id: string }>(
+        `SELECT id FROM consent
+         WHERE principal_id = $1 AND purpose_id = $2 AND status = 'active'
+         LIMIT 1`,
+        [p.id, purposeId],
+      );
+      return {
+        principal_id: p.id,
+        language: p.language,
+        active_consent_id: cRes.rows[0]?.id ?? null,
+      };
+    });
+  }
+
+  /**
+   * Checks and records BOTH `nonce` and `artefactId` in `cm_replay_guard`
+   * inside one RLS-scoped PostgreSQL transaction. Throws `409 cm_replay_detected`
+   * if either identifier was already seen.
+   */
+  async checkAndRecordCmReplay(
+    tenantId: string,
+    nonce: string,
+    artefactId: string,
+  ): Promise<void> {
+    const cleanNonce = nonce.trim();
+    const cleanArtefact = artefactId.trim();
+    if (!cleanNonce || !cleanArtefact) {
+      throw new TrustGateError(
+        409,
+        "cm_replay_detected",
+        "Consent Manager webhook replay guard requires non-empty nonce and artefact_id.",
+      );
+    }
+    await withTenantTransaction(this.pool, tenantId, async (client) => {
+      const existing = await client.query<{ nonce_or_artefact_id: string }>(
+        `SELECT nonce_or_artefact_id FROM cm_replay_guard
+         WHERE nonce_or_artefact_id = $1 OR nonce_or_artefact_id = $2
+         LIMIT 1`,
+        [cleanNonce, cleanArtefact],
+      );
+      if (existing.rows.length > 0) {
+        throw new TrustGateError(
+          409,
+          "cm_replay_detected",
+          "Consent Manager webhook replay detected for nonce or artefact_id.",
+        );
+      }
+      await client.query(
+        `INSERT INTO cm_replay_guard (tenant_id, nonce_or_artefact_id)
+         VALUES ($1, $2), ($1, $3)`,
+        [tenantId, cleanNonce, cleanArtefact],
+      );
+    });
+  }
+
+  /**
+   * Retention-expiry lifecycle job against PostgreSQL under RLS:
+   * flips active consents with `expires_at <= now()` to `expired`, bumps
+   * `data_principal.cache_epoch`, creates `erasure_task` + `outbox_event`,
+   * and appends hash-linked `audit_log` rows atomically.
+   */
+  async runRetentionExpiryJob(
+    tenantId: string,
+    actor = "system:retention-job",
+    idPrefix = `job-${Date.now()}`,
+  ): Promise<{
+    readonly expired_consent_ids: readonly string[];
+    readonly erasure_task_ids: readonly string[];
+  }> {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const nowIso = this.now().toISOString();
+      const dueRes = await client.query<{
+        id: string;
+        principal_id: string;
+        purpose_code: string;
+      }>(
+        `SELECT c.id, c.principal_id, p.code AS purpose_code
+         FROM consent c
+         JOIN purpose p ON p.tenant_id = c.tenant_id AND p.id = c.purpose_id
+         WHERE c.status = 'active' AND c.expires_at IS NOT NULL AND c.expires_at <= $1::timestamptz
+         ORDER BY c.expires_at ASC`,
+        [nowIso],
+      );
+
+      const expiredConsentIds: string[] = [];
+      const erasureTaskIds: string[] = [];
+
+      for (let i = 0; i < dueRes.rows.length; i++) {
+        const row = dueRes.rows[i]!;
+        const taskId = `er-${idPrefix}-${i + 1}`;
+        const auditId = `aud-${idPrefix}-${i + 1}`;
+
+        await client.query(
+          `UPDATE consent SET status = 'expired' WHERE id = $1 AND status = 'active'`,
+          [row.id],
+        );
+        const epochRes = await client.query<{ cache_epoch: string | number }>(
+          `UPDATE data_principal SET cache_epoch = cache_epoch + 1 WHERE id = $1 RETURNING cache_epoch`,
+          [row.principal_id],
+        );
+        const newEpoch = Number(epochRes.rows[0]?.cache_epoch ?? 0);
+
+        await client.query(
+          `INSERT INTO erasure_task (id, tenant_id, principal_id, consent_id, status)
+           VALUES ($1, $2, $3, $4, 'pending')`,
+          [taskId, tenantId, row.principal_id, row.id],
+        );
+        await client.query(
+          `INSERT INTO outbox_event (tenant_id, topic, aggregate_type, aggregate_id, payload_json)
+           VALUES ($1, 'erasure.requested', 'erasure_task', $2, $3::jsonb)`,
+          [
+            tenantId,
+            taskId,
+            JSON.stringify({ consent_id: row.id, principal_id: row.principal_id, reason: "retention_period_elapsed" }),
+          ],
+        );
+        await this.appendAuditInTx(client, tenantId, {
+          id: auditId,
+          actor,
+          action: "consent.expired",
+          entity: "consent",
+          entity_id: row.id,
+          metadata_json: {
+            purpose_code: row.purpose_code,
+            new_cache_epoch: newEpoch,
+            erasure_task_id: taskId,
+          },
+          ts: nowIso,
+        });
+
+        expiredConsentIds.push(row.id);
+        erasureTaskIds.push(taskId);
+      }
+
+      return {
+        expired_consent_ids: expiredConsentIds,
+        erasure_task_ids: erasureTaskIds,
+      };
+    });
+  }
+
+  /**
+   * Reads minors (`is_minor = true`) whose DOB is present for minor-to-adult
+   * transition checks under RLS.
+   */
+  async listMinorPrincipals(tenantId: string): Promise<
+    Array<{
+      readonly id: string;
+      readonly cbs_customer_id: string;
+      readonly dob: string | null;
+      readonly is_minor: boolean;
+    }>
+  > {
+    return withTenantTransaction(this.pool, tenantId, async (client) => {
+      const res = await client.query<{
+        id: string;
+        cbs_customer_id: string;
+        dob: string | Date | null;
+        is_minor: boolean;
+      }>(
+        `SELECT id, cbs_customer_id, dob, is_minor
+         FROM data_principal
+         WHERE is_minor = true`,
+      );
+      return res.rows.map((r) => ({
+        id: r.id,
+        cbs_customer_id: r.cbs_customer_id,
+        dob:
+          r.dob === null
+            ? null
+            : r.dob instanceof Date
+              ? r.dob.toISOString().slice(0, 10)
+              : String(r.dob).slice(0, 10),
+        is_minor: r.is_minor,
+      }));
+    });
+  }
 }
 
 export class PostgresRuntimeConfigError extends Error {

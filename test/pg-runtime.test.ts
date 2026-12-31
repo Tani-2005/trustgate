@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createTrustGateRuntime } from "../src/api.ts";
+import { signCmWebhookPayload } from "../src/rails.ts";
 import {
   PostgresRuntimeConfigError,
   PostgresTrustGateAdapter,
@@ -228,7 +229,12 @@ describe(
         assert.equal(verify.checked_count, 4);
 
         // 10. HTTP-level cutover test: createTrustGateRuntime delegates directly to pgAdapter.
-        const runtime = createTrustGateRuntime({ pgAdapter: adapter, env: "production" });
+        const cmSecret = "ci-cm-webhook-secret-123";
+        const runtime = createTrustGateRuntime({
+          pgAdapter: adapter,
+          env: "production",
+          cmWebhookSecret: cmSecret,
+        });
         const server = createServer((req, res) => void runtime.handler(req, res));
         await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
         const addr = server.address();
@@ -257,6 +263,97 @@ describe(
           const audJson = (await audRes.json()) as { valid: boolean; checked_count: number };
           assert.equal(audJson.valid, true);
           assert.equal(audJson.checked_count, 4);
+
+          // 11. Consent Manager webhook over HTTP backed by PostgreSQL cm_replay_guard.
+          const tsNow = new Date().toISOString();
+          const grantBody = JSON.stringify({
+            artefact_id: "CM-ART-CI-1001",
+            principal_id: "100234",
+            purpose_code: "MARKETING_WHATSAPP",
+            action: "grant",
+            notice_version: "v2.1-en",
+            issued_at: tsNow,
+          });
+          const grantSig1 = signCmWebhookPayload(grantBody, tsNow, "nonce-ci-g1", cmSecret);
+          const cmGrant1 = await fetch(`${base}/v1/consent-manager/artefacts`, {
+            method: "POST",
+            headers: {
+              "X-Tenant-Id": "bank-001",
+              "Content-Type": "application/json",
+              "Idempotency-Key": "cm-grant-idem-01",
+              "X-CM-Timestamp": tsNow,
+              "X-CM-Nonce": "nonce-ci-g1",
+              "X-CM-Signature": grantSig1,
+            },
+            body: grantBody,
+          });
+          assert.equal(cmGrant1.status, 202);
+          const cmGrantJson = (await cmGrant1.json()) as {
+            consent: { source: string; status: string };
+          };
+          assert.equal(cmGrantJson.consent.source, "consent_manager");
+          assert.equal(cmGrantJson.consent.status, "active");
+
+          // Same signed artefact with fresh Idempotency-Key MUST be blocked by Postgres cm_replay_guard.
+          const cmReplay1 = await fetch(`${base}/v1/consent-manager/artefacts`, {
+            method: "POST",
+            headers: {
+              "X-Tenant-Id": "bank-001",
+              "Content-Type": "application/json",
+              "Idempotency-Key": "cm-grant-idem-02",
+              "X-CM-Timestamp": tsNow,
+              "X-CM-Nonce": "nonce-ci-g1",
+              "X-CM-Signature": grantSig1,
+            },
+            body: grantBody,
+          });
+          assert.equal(cmReplay1.status, 409);
+
+          // Fresh nonce reusing same artefact_id MUST also be blocked by Postgres cm_replay_guard.
+          const grantSig2 = signCmWebhookPayload(grantBody, tsNow, "nonce-ci-g2", cmSecret);
+          const cmReplay2 = await fetch(`${base}/v1/consent-manager/artefacts`, {
+            method: "POST",
+            headers: {
+              "X-Tenant-Id": "bank-001",
+              "Content-Type": "application/json",
+              "Idempotency-Key": "cm-grant-idem-03",
+              "X-CM-Timestamp": tsNow,
+              "X-CM-Nonce": "nonce-ci-g2",
+              "X-CM-Signature": grantSig2,
+            },
+            body: grantBody,
+          });
+          assert.equal(cmReplay2.status, 409);
+
+          // Signed withdraw artefact flips consent back to withdrawn in Postgres.
+          const wdBody = JSON.stringify({
+            artefact_id: "CM-ART-CI-1002",
+            principal_id: "100234",
+            purpose_code: "MARKETING_WHATSAPP",
+            action: "withdraw",
+            notice_version: "v2.1-en",
+            issued_at: tsNow,
+          });
+          const wdSig = signCmWebhookPayload(wdBody, tsNow, "nonce-ci-w1", cmSecret);
+          const cmWithdraw = await fetch(`${base}/v1/consent-manager/artefacts`, {
+            method: "POST",
+            headers: {
+              "X-Tenant-Id": "bank-001",
+              "Content-Type": "application/json",
+              "Idempotency-Key": "cm-wd-idem-01",
+              "X-CM-Timestamp": tsNow,
+              "X-CM-Nonce": "nonce-ci-w1",
+              "X-CM-Signature": wdSig,
+            },
+            body: wdBody,
+          });
+          assert.equal(cmWithdraw.status, 202);
+          const chkAfterCmWd = await adapter.checkConsent(
+            "bank-001",
+            "100234",
+            "MARKETING_WHATSAPP",
+          );
+          assert.equal(chkAfterCmWd.body.allowed, false);
 
           const uatBlocked = await fetch(`${base}/v1/audit/tamper`, {
             method: "POST",

@@ -12,6 +12,7 @@ import {
   dispatchNotification,
   processWhatsappReply,
   verifyCmWebhook,
+  verifyCmWebhookSignatureAndTimestamp,
   verifyOtpChallenge,
 } from "./rails.ts";
 import {
@@ -1358,6 +1359,112 @@ export function createTrustGateRuntime(
           issued_at: issuedAt,
           expires_at: expiresAt,
         };
+
+        if (pgAdapter) {
+          // 1. Verify HMAC-SHA256 + timestamp skew FIRST (fail closed before touching DB).
+          verifyCmWebhookSignatureAndTimestamp({
+            raw_body: rawBody,
+            signature,
+            timestamp,
+            nonce,
+            secret: cmWebhookSecret,
+            now_ms: store.now().getTime(),
+          });
+
+          // 2. Check & record replay guard inside PostgreSQL (409 on duplicate nonce or artefact_id).
+          await pgAdapter.checkAndRecordCmReplay(
+            tenantId,
+            nonce,
+            artefactReq.artefact_id,
+          );
+
+          // 3. Dispatch grant / withdraw directly against PostgreSQL under RLS.
+          const pgPurpose = await pgAdapter.findPurposeByCode(
+            tenantId,
+            artefactReq.purpose_code,
+          );
+          if (!pgPurpose) {
+            throw new TrustGateError(
+              404,
+              "purpose_not_found",
+              `Purpose "${artefactReq.purpose_code}" not found.`,
+            );
+          }
+          if (pgPurpose.legal_basis === "legal_obligation") {
+            throw new TrustGateError(
+              422,
+              "statutory_purpose_no_consent",
+              "Legal obligation purposes cannot be modified via Consent Manager artefact.",
+            );
+          }
+
+          const lookup = await pgAdapter.findPrincipalAndActiveConsent(
+            tenantId,
+            artefactReq.principal_id,
+            pgPurpose.id,
+          );
+
+          if (artefactReq.action === "grant") {
+            const pgNotice = await pgAdapter.getCurrentNotice(
+              tenantId,
+              pgPurpose.code,
+              lookup.language,
+            );
+            const effectiveExpires =
+              artefactReq.expires_at ??
+              addDaysIso(artefactReq.issued_at, pgPurpose.retention_days);
+            const { consent: created } = await pgAdapter.createConsent(tenantId, {
+              id: `C-CM-${store.newRecordId("art")}`,
+              principal_id: lookup.principal_id,
+              purpose_id: pgPurpose.id,
+              purpose_code: pgPurpose.code,
+              notice_id: pgNotice.id,
+              status: "active",
+              channel: "consent_manager",
+              source: "consent_manager",
+              cm_artefact_ref: artefactReq.artefact_id,
+              granted_at: artefactReq.issued_at,
+              expires_at: effectiveExpires,
+              proof_ref: `cm:${artefactReq.artefact_id}`,
+              actor: "consent_manager",
+              idempotency_key: idempotencyKey,
+              audit_entry_id: store.newRecordId("aud"),
+            });
+            const outcome: ConsentOutcomeView = {
+              consent: created,
+              outcome_label: "Active",
+              receipt_text: null,
+              notification_status: "not_applicable",
+              challenge_id: null,
+            };
+            await sendMutation(202, outcome);
+            return;
+          }
+
+          if (!lookup.active_consent_id) {
+            throw new TrustGateError(
+              404,
+              "active_consent_not_found",
+              `No active consent found for principal "${lookup.principal_id}" and purpose "${pgPurpose.code}".`,
+            );
+          }
+          const { consent: withdrawn } = await pgAdapter.withdrawConsentAtomic(
+            tenantId,
+            lookup.active_consent_id,
+            "consent_manager",
+            store.newRecordId("er"),
+            store.newRecordId("aud"),
+          );
+          const outcome: ConsentOutcomeView = {
+            consent: withdrawn,
+            outcome_label: "Withdrawn",
+            receipt_text: null,
+            notification_status: "not_applicable",
+            challenge_id: null,
+          };
+          await sendMutation(202, outcome);
+          return;
+        }
 
         verifyCmWebhook(store, {
           tenant_id: tenantId,

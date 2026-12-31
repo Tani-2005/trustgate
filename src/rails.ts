@@ -546,20 +546,14 @@ export function signCmWebhookPayload(
     .digest("hex");
 }
 
-export function verifyCmWebhook(
-  store: InMemoryTrustGateStore,
-  params: {
-    tenant_id: string;
-    raw_body: string;
-    signature: string;
-    timestamp: string;
-    nonce: string;
-    artefact_id: string;
-    secret: string;
-  },
-): void {
-  store.getTenant(params.tenant_id);
-
+export function verifyCmWebhookSignatureAndTimestamp(params: {
+  raw_body: string;
+  signature: string;
+  timestamp: string;
+  nonce: string;
+  secret: string;
+  now_ms?: number;
+}): void {
   if (!params.timestamp.trim()) {
     throw new TrustGateError(
       401,
@@ -577,7 +571,8 @@ export function verifyCmWebhook(
     );
   }
 
-  const skewMs = Math.abs(store.now().getTime() - tsMs);
+  const nowMs = params.now_ms ?? Date.now();
+  const skewMs = Math.abs(nowMs - tsMs);
   if (skewMs > CM_MAX_SKEW_MS) {
     throw new TrustGateError(
       401,
@@ -599,6 +594,30 @@ export function verifyCmWebhook(
       "Consent Manager webhook HMAC-SHA256 signature verification failed.",
     );
   }
+}
+
+export function verifyCmWebhook(
+  store: InMemoryTrustGateStore,
+  params: {
+    tenant_id: string;
+    raw_body: string;
+    signature: string;
+    timestamp: string;
+    nonce: string;
+    artefact_id: string;
+    secret: string;
+  },
+): void {
+  store.getTenant(params.tenant_id);
+
+  verifyCmWebhookSignatureAndTimestamp({
+    raw_body: params.raw_body,
+    signature: params.signature,
+    timestamp: params.timestamp,
+    nonce: params.nonce,
+    secret: params.secret,
+    now_ms: store.now().getTime(),
+  });
 
   const nonce = params.nonce.trim();
   const artefactId = params.artefact_id.trim();
